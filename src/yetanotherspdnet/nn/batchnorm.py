@@ -30,6 +30,7 @@ from yetanotherspdnet.functions.spd_geometries.kullback_leibler import (
 from yetanotherspdnet.functions.spd_geometries.kullback_leibler_symmetrized import (
     GeometricArithmeticHarmonicMean,
     GeometricEuclideanHarmonicCurve,
+    SymmetrizedKullbackLeiblerExpCoordinates,
     SymmetrizedKullbackLeiblerFisherVectorAffineInvariantCoordinates,
     SymmetrizedKullbackLeiblerStdScalar,
 )
@@ -1239,13 +1240,17 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         "geometric_arithmetic_harmonic": AffineInvariantParallelTransportCoordinates,
     }
 
+    # Return maps: inverse of the Fisher vector maps above, so that a batch with
+    # Fisher vectors z at Covbias is mapped back to SPD matrices with Fisher vectors z.
     _EXP_COORDINATES_FUNS = {
         "affine_invariant": AffineInvariantExpCoordinates,
         "affine_invariant_gevd": AffineInvariantExpCoordinates,  # TODO make native function for gevd
         "log_euclidean": LogEuclideanExpCoordinates,
+        # TODO: the left/right KL Fisher vectors are affine in X (resp. X^{-1}), their exact
+        # inverses are not defined on all coordinates. The AI exponential is kept for now.
         "arithmetic": AffineInvariantExpCoordinates,
         "harmonic": AffineInvariantExpCoordinates,
-        "geometric_arithmetic_harmonic": AffineInvariantExpCoordinates,
+        "geometric_arithmetic_harmonic": SymmetrizedKullbackLeiblerExpCoordinates,
     }
 
     def __init__(
@@ -1266,6 +1271,8 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         tensor_format: str = "diagonal",
         tensor_full_mode: str = "ledoit_wolf",
         tensor_adaptive_momentum: float = 0.1,
+        tensor_diagonal_mode: str = "batch",
+        tensor_direct_step: float | None = None,
         device: torch.device = torch.device("cpu"),
         dtype: torch.dtype = torch.float64,
     ) -> None:
@@ -1350,10 +1357,30 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
 
         tensor_full_mode : str, optional
             Default is "ledoit_wolf"
-            Choices are "ledoit_wolf" and "adaptive"
+            Choices are "ledoit_wolf", "adaptive", "online" and "direct".
+            - "ledoit_wolf": shrunk batch covariance, running covariance for inference.
+            - "adaptive": moving average attached to the previous batch mean,
+              running covariance for inference.
+            - "online": single state (running mean, running covariance) for training
+              and inference. In training, the running covariance is transported to the
+              batch mean and averaged with the batch covariance (step momentum).
+              The result normalizes the batch, then is transported to the new running mean.
+            - "direct": same as "online", but the state is an estimate X of the inverse
+              square root C^{-1/2} (no eigendecomposition). In training, X is transported
+              to the batch mean and updated by one step of
+              X <- X - step * sym((X C_batch X - I) X), then transported to the new running mean.
 
         tensor_adaptive_momentum : float, optional
             Default is 0.1
+
+        tensor_diagonal_mode : str, optional
+            Used when tensor_format is "diagonal". Default is "batch".
+            Choices are "batch" (batch variances) and "online"
+            (moving average of the variances with step momentum, single state as in "online").
+
+        tensor_direct_step : float | None, optional
+            Step of the "direct" mode. Default is None, which means momentum / 2:
+            then the slowest modes of X have the same memory as the "online" average.
 
         device: torch.device, optional
             Device on which to store the parameters.
@@ -1369,11 +1396,23 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             f"expected tensor_format in ['diagonal', 'full'], got {tensor_format}"
         )
         self.tensor_format = tensor_format
-        assert tensor_full_mode in ["ledoit_wolf", "adaptive"], (
-            f"expected tensor_full_mode in ['ledoit-wolf', 'adaptive'], got {tensor_full_mode}"
+        assert tensor_full_mode in ["ledoit_wolf", "adaptive", "online", "direct"], (
+            "expected tensor_full_mode in ['ledoit_wolf', 'adaptive', 'online', 'direct'], "
+            f"got {tensor_full_mode}"
         )
         self.tensor_full_mode = tensor_full_mode
         self.tensor_adaptive_momentum = tensor_adaptive_momentum
+        assert tensor_diagonal_mode in ["batch", "online"], (
+            f"expected tensor_diagonal_mode in ['batch', 'online'], got {tensor_diagonal_mode}"
+        )
+        self.tensor_diagonal_mode = tensor_diagonal_mode
+        self.tensor_direct_step = (
+            momentum / 2 if tensor_direct_step is None else tensor_direct_step
+        )
+        # "online" and "direct" keep a single state, used both in training and inference
+        self.single_state = (
+            tensor_format == "diagonal" and tensor_diagonal_mode == "online"
+        ) or (tensor_format == "full" and tensor_full_mode in ["online", "direct"])
 
         super().__init__(
             n_features=n_features,
@@ -1403,7 +1442,10 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         if self.tensor_format == "diagonal":
             self.transport_tensor_fun = _transport_fun_identity
             self.var_fun = SampleVariance.apply
-            self.get_norm_var = self.get_norm_var_identity
+            if self.tensor_diagonal_mode == "batch":
+                self.get_norm_var = self.get_norm_var_identity
+            elif self.tensor_diagonal_mode == "online":
+                self.get_norm_var = self.get_norm_var_online
             # set running tensor
             self.register_buffer(
                 "running_covTensor",
@@ -1428,6 +1470,18 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
                 )
                 self.register_buffer(
                     "CovTensor_adaptive",
+                    torch.eye(self.dim, dtype=self.dtype, device=self.device),
+                )
+            elif self.tensor_full_mode == "online":
+                self.var_fun = SampleCovariance.apply
+                self.get_norm_var = self.get_norm_var_online
+            elif self.tensor_full_mode == "direct":
+                # the update uses the Fisher vectors themselves, not their d x d covariance
+                self.var_fun = _identity
+                self.get_norm_var = self.get_norm_invsqrt_direct
+                # running estimate of the inverse square root of the covariance
+                self.register_buffer(
+                    "running_invsqrtTensor",
                     torch.eye(self.dim, dtype=self.dtype, device=self.device),
                 )
             # set running tensor
@@ -1457,6 +1511,72 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             self.CovTensor_adaptive = CovTensor.detach()
             self.previous_mean = mean.detach()
         return CovTensor
+
+    def _init_single_state(self, mean: torch.Tensor, scale: torch.Tensor) -> None:
+        """
+        Initialize the single state of the "online" and "direct" modes on the first batch:
+        running mean at the batch mean, covariance scale * I (or inverse square root scale^{-1/2} * I),
+        where scale is the mean variance of the batch Fisher vectors.
+        """
+        with torch.no_grad():
+            self.running_mean = mean.detach().clone()
+            if self.tensor_format == "diagonal":
+                self.running_covTensor = scale * torch.ones_like(self.running_covTensor)
+            elif self.tensor_full_mode == "online":
+                self.running_covTensor = scale * torch.eye(
+                    self.dim, dtype=self.dtype, device=mean.device
+                )
+            else:
+                self.running_invsqrtTensor = scale ** (-0.5) * torch.eye(
+                    self.dim, dtype=self.dtype, device=mean.device
+                )
+
+    def get_norm_var_online(
+        self, CovTensor_batch: torch.Tensor, mean: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Auxiliary function for the "online" covariance tensor of Fisher vectors.
+        Same as the adaptive update, but the memory is the running covariance,
+        transported from the running mean to the batch mean.
+        """
+        if self.training_step == 0:
+            scale = (
+                CovTensor_batch.mean()
+                if self.tensor_format == "diagonal"
+                else torch.diagonal(CovTensor_batch).mean()
+            )
+            self._init_single_state(mean, scale.detach())
+        return (1 - self.momentum) * self.transport_tensor_fun(
+            self.running_covTensor, self.running_mean, mean
+        ) + self.momentum * CovTensor_batch
+
+    def get_norm_invsqrt_direct(
+        self, data_fisher_vec: torch.Tensor, mean: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Auxiliary function for the "direct" mode: one step on the inverse square root.
+
+        With X the running inverse square root transported to the batch mean and
+        C_batch = S^T S / n the batch covariance of the Fisher vectors S (n x dim),
+        the step is X - step * sym((X C_batch X - I) X), i.e. a Riemannian gradient
+        step on f(X) = tr(X C_batch X) / 2 - log det X, whose minimizer is C_batch^{-1/2}.
+        It is a damped Newton-Schulz step and costs O(n dim^2).
+        The step is capped at 1 / (1 + ||X C_batch X||) to avoid overshooting.
+        """
+        n_samples = data_fisher_vec.shape[-2]
+        if self.training_step == 0:
+            self._init_single_state(
+                mean, (data_fisher_vec**2).sum().detach() / (n_samples * self.dim)
+            )
+        X = self.transport_tensor_fun(self.running_invsqrtTensor, self.running_mean, mean)
+        V = X @ data_fisher_vec.transpose(-2, -1) / n_samples**0.5  # V V^T = X C_batch X
+        with torch.no_grad():
+            step = min(
+                self.tensor_direct_step,
+                1 / (1 + torch.linalg.matrix_norm(V, ord=2).item() ** 2),
+            )
+        U = V @ (V.transpose(-2, -1) @ X) - X
+        return X - step * 0.5 * (U + U.transpose(-2, -1))
 
     def _init_neutral_bias(self) -> None:
         """
@@ -1508,7 +1628,11 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             self.tensor_bias_fun = self._tensor_bias_diagonal
             self.coordinates_transport_fun = _transport_fun_identity
         elif self.tensor_format == "full":
-            self.tensor_norm_fun = self._tensor_norm_full
+            if self.tensor_full_mode == "direct":
+                # the normalization parameter is already the inverse square root
+                self.tensor_norm_fun = self._tensor_norm_full_direct
+            else:
+                self.tensor_norm_fun = self._tensor_norm_full
             self.tensor_bias_fun = self._tensor_bias_full
             if self.norm_and_bias_mode == "whitening":
                 self.coordinates_transport_fun = _transport_fun_identity
@@ -1534,6 +1658,14 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         """
         CovTensor_inv_sqrtm = InvSqrtmSPD.apply(CovTensor)
         return data @ CovTensor_inv_sqrtm.T
+
+    def _tensor_norm_full_direct(
+        self, data: torch.Tensor, InvSqrtTensor: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Normalize Fisher vectors with an estimate of the inverse square root of the covariance
+        """
+        return data @ InvSqrtTensor.T
 
     def _tensor_bias_diagonal(
         self, data: torch.Tensor, Tensorbias: torch.Tensor
@@ -1606,11 +1738,22 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             parameters_batch[0],
             self.momentum,
         )
-        self.running_covTensor = self.transport_tensor_fun(
-            self.running_covTensor, self.running_mean, new_running_mean
-        ) + self.momentum * self.transport_tensor_fun(
-            parameters_batch[1], parameters[0], new_running_mean
-        )
+        if self.single_state:
+            # "online" / "direct": the tensor used for normalization already contains the
+            # running memory, it is only transported from the batch mean to the new running mean
+            new_running_tensor = self.transport_tensor_fun(
+                parameters[1].detach(), parameters[0], new_running_mean
+            )
+            if self.tensor_format == "full" and self.tensor_full_mode == "direct":
+                self.running_invsqrtTensor = new_running_tensor
+            else:
+                self.running_covTensor = new_running_tensor
+        else:
+            self.running_covTensor = (1 - self.momentum) * self.transport_tensor_fun(
+                self.running_covTensor, self.running_mean, new_running_mean
+            ) + self.momentum * self.transport_tensor_fun(
+                parameters_batch[1], parameters[0], new_running_mean
+            )
         self.running_mean = new_running_mean
 
     def _get_running_parameters(
@@ -1620,7 +1763,10 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         Get running parameters
         """
         running_mean = self.running_mean
-        running_covTensor = self.running_covTensor
+        if self.tensor_format == "full" and self.tensor_full_mode == "direct":
+            running_covTensor = self.running_invsqrtTensor
+        else:
+            running_covTensor = self.running_covTensor
         # compute Fisher vectors
         data_fisher_vec = self.fisher_vec_fun(data, running_mean)
         return (running_mean, running_covTensor), data_fisher_vec

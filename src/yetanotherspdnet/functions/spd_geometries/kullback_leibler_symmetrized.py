@@ -2,13 +2,19 @@ import torch
 from torch.autograd import Function
 
 from yetanotherspdnet.functions.spd_linalg import (
+    Coloring,
     CongruenceSPD,
     InvmSPD,
     SqrtmAndInvSqrtmSPD,
+    SqrtmSPD,
+    SymCoordinatesToMatrix,
     SymMatrixToCoordinates,
+    coloring,
     congruence_SPD,
     invm_SPD,
     sqrtm_and_inv_sqrtm_SPD,
+    sqrtm_SPD,
+    sym_coordinates_to_matrix,
     sym_matrix_to_coordinates,
 )
 
@@ -307,3 +313,64 @@ def SymmetrizedKullbackLeiblerFisherVectorAffineInvariantCoordinates(
     data_transf1 = CongruenceSPD.apply(data, G_inv_sqrtm)
     data_transf2 = CongruenceSPD.apply(data_invm, G_sqrtm)
     return SymMatrixToCoordinates.apply(data_transf1 - data_transf2) / 4
+
+
+# ------------------------------------------------------------------------------
+# Inverse of the Fisher vector map (return map used by the batch normalization)
+# ------------------------------------------------------------------------------
+# With M = G^{-1/2} X G^{-1/2}, the Fisher vector above is Z = (M - M^{-1}) / 4.
+# Solving M^2 - 4 Z M - I = 0 for the SPD root gives M = 2 Z + (I + 4 Z^2)^{1/2},
+# so X = G^{1/2} M G^{1/2}. This is exp(asinh(2 Z)) written without eigh of Z,
+# and it is the exact inverse of the Fisher vector map, for every symmetric Z.
+def symmetrized_kullback_leibler_exp_coordinates(
+    data_coordinates: torch.Tensor, reference_point: torch.Tensor
+) -> torch.Tensor:
+    """
+    Inverse of the symmetrized Kullback-Leibler Fisher vector map
+    (coordinates w.r.t. affine-invariant geometry)
+
+    Parameters
+    ----------
+    data_coordinates : torch.Tensor of shape (..., n_features*(n_features+1)//2)
+        Batch of Fisher vectors in the tangent space of reference_point
+
+    reference_point : torch.Tensor of shape (n_features, n_features)
+        SPD matrix
+
+    Returns
+    -------
+    data : torch.Tensor of shape (..., n_features, n_features)
+        Batch of SPD matrices whose Fisher vectors at reference_point are data_coordinates
+    """
+    Z = sym_coordinates_to_matrix(data_coordinates, reference_point.shape[0])
+    ZZ = Z @ Z
+    Identity = torch.eye(Z.shape[-1], dtype=Z.dtype, device=Z.device)
+    M = 2 * Z + sqrtm_SPD(Identity + 2 * (ZZ + ZZ.transpose(-2, -1)))[0]
+    return coloring(M, reference_point)
+
+
+def SymmetrizedKullbackLeiblerExpCoordinates(
+    data_coordinates: torch.Tensor, reference_point: torch.Tensor
+) -> torch.Tensor:
+    """
+    Inverse of the symmetrized Kullback-Leibler Fisher vector map
+    (coordinates w.r.t. affine-invariant geometry)
+
+    Parameters
+    ----------
+    data_coordinates : torch.Tensor of shape (..., n_features*(n_features+1)//2)
+        Batch of Fisher vectors in the tangent space of reference_point
+
+    reference_point : torch.Tensor of shape (n_features, n_features)
+        SPD matrix
+
+    Returns
+    -------
+    data : torch.Tensor of shape (..., n_features, n_features)
+        Batch of SPD matrices whose Fisher vectors at reference_point are data_coordinates
+    """
+    Z = SymCoordinatesToMatrix.apply(data_coordinates, reference_point.shape[0])
+    ZZ = Z @ Z
+    Identity = torch.eye(Z.shape[-1], dtype=Z.dtype, device=Z.device)
+    M = 2 * Z + SqrtmSPD.apply(Identity + 2 * (ZZ + ZZ.transpose(-2, -1)))
+    return Coloring.apply(M, reference_point)
