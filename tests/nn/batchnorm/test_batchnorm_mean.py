@@ -73,7 +73,7 @@ class TestBatchNormSPDMean:
             ),
         ],
     )
-    @pytest.mark.parametrize("norm_only", [True, False])
+    @pytest.mark.parametrize("mean_norm_only", [True, False])
     @pytest.mark.parametrize("norm_and_bias_mode", ["whitening", "parallel_transport"])
     @pytest.mark.parametrize(
         "norm_strategy, minibatch_mode",
@@ -91,7 +91,7 @@ class TestBatchNormSPDMean:
         n_features,
         mean_type,
         mean_options,
-        norm_only,
+        mean_norm_only,
         norm_and_bias_mode,
         norm_strategy,
         minibatch_mode,
@@ -109,7 +109,7 @@ class TestBatchNormSPDMean:
             mean_type,
             mean_options,
             momentum=momentum,
-            norm_only=norm_only,
+            mean_norm_only=mean_norm_only,
             norm_and_bias_mode=norm_and_bias_mode,
             norm_strategy=norm_strategy,
             minibatch_mode=minibatch_mode,
@@ -124,7 +124,7 @@ class TestBatchNormSPDMean:
         assert layer.mean_type == mean_type
         assert layer.mean_options == mean_options
         assert layer.momentum == momentum
-        assert layer.norm_only == norm_only
+        assert layer.mean_norm_only == mean_norm_only
         assert layer.norm_and_bias_mode == norm_and_bias_mode
         assert layer.norm_strategy == norm_strategy
         assert layer.minibatch_mode == minibatch_mode
@@ -133,16 +133,23 @@ class TestBatchNormSPDMean:
         assert layer.parametrization_mode == parametrization_mode
         assert layer.device.type == device.type
         assert layer.dtype == dtype
-        if norm_only:
-            # check no parameters in that case
-            assert len(list(layer.parameters())) == 0
+
+        assert is_spd(layer.Covbias)
+        assert_close(layer.Covbias, torch.eye(n_features, device=device, dtype=dtype))
+        if mean_norm_only:
+            assert not isinstance(layer.Covbias, torch.nn.Parameter)
+            assert not is_parametrized(layer, "Covbias")
+            assert not layer.Covbias.requires_grad
+            # no learnable cov bias among the parameters
+            assert all("Covbias" not in name for name, _ in layer.named_parameters())
         else:
-            # check that we have one and only one parameter
-            assert len(list(layer.parameters())) == 1
-            assert is_spd(layer.Covbias)
-            assert_close(
-                layer.Covbias, torch.eye(n_features, device=device, dtype=dtype)
+            assert is_parametrized(layer, "Covbias")
+            assert isinstance(
+                layer.parametrizations.Covbias.original, torch.nn.Parameter
             )
+            assert layer.Covbias.requires_grad
+            # learnable cov bias among the parameters
+            assert any("Covbias" in name for name, _ in layer.named_parameters())
 
         # TODO: add check that the correct inner functions are selected ?
 
@@ -164,7 +171,7 @@ class TestBatchNormSPDMean:
             ),
         ],
     )
-    @pytest.mark.parametrize("norm_only", [True, False])
+    @pytest.mark.parametrize("mean_norm_only", [True, False])
     @pytest.mark.parametrize("norm_and_bias_mode", ["whitening", "parallel_transport"])
     @pytest.mark.parametrize(
         "norm_strategy, minibatch_mode",
@@ -184,7 +191,7 @@ class TestBatchNormSPDMean:
         cond,
         mean_type,
         mean_options,
-        norm_only,
+        mean_norm_only,
         norm_and_bias_mode,
         norm_strategy,
         minibatch_mode,
@@ -204,7 +211,7 @@ class TestBatchNormSPDMean:
             mean_type,
             mean_options,
             momentum=momentum,
-            norm_only=norm_only,
+            mean_norm_only=mean_norm_only,
             norm_and_bias_mode=norm_and_bias_mode,
             norm_strategy=norm_strategy,
             minibatch_mode=minibatch_mode,
@@ -224,23 +231,6 @@ class TestBatchNormSPDMean:
         )
 
         output = layer(X)
-
-        assert is_spd(layer.Covbias)
-        assert_close(layer.Covbias, torch.eye(n_features, device=device, dtype=dtype))
-        if norm_only:
-            assert not isinstance(layer.Covbias, torch.nn.Parameter)
-            assert not is_parametrized(layer, "Covbias")
-            assert not layer.Covbias.requires_grad
-            # no learnable bias among the parameters, and nothing got a gradient
-            assert all("Covbias" not in name for name, _ in layer.named_parameters())
-        else:
-            assert is_parametrized(layer, "Covbias")
-            assert isinstance(
-                layer.parametrizations.Covbias.original, torch.nn.Parameter
-            )
-            assert layer.Covbias.requires_grad
-            # no learnable bias among the parameters, and nothing got a gradient
-            assert any("Covbias" in name for name, _ in layer.named_parameters())
 
         assert output.shape == X.shape
         assert output.dtype == X.dtype
@@ -278,15 +268,13 @@ class TestBatchNormSPDMean:
         elif mean_type == "geometric_arithmetic_harmonic":
             G_output = geometric_arithmetic_harmonic_mean(output)
 
-        if norm_only:
+        if mean_norm_only:
             assert_close(
                 G_output,
                 torch.eye(n_features, dtype=dtype, device=device),
-                atol=1e-3,  # necessary for gevd mean
-                rtol=1e-4,
             )
         else:
-            assert_close(G_output, layer.Covbias, atol=1e-3, rtol=1e-4)
+            assert_close(G_output, layer.Covbias)
 
     @pytest.mark.parametrize("n_matrices", [10])
     @pytest.mark.parametrize("n_features, cond", [(100, 1000)])
@@ -306,7 +294,7 @@ class TestBatchNormSPDMean:
             ),
         ],
     )
-    @pytest.mark.parametrize("norm_only", [True, False])
+    @pytest.mark.parametrize("mean_norm_only", [True, False])
     @pytest.mark.parametrize("norm_and_bias_mode", ["whitening", "parallel_transport"])
     @pytest.mark.parametrize(
         "norm_strategy, minibatch_mode",
@@ -326,7 +314,7 @@ class TestBatchNormSPDMean:
         cond,
         mean_type,
         mean_options,
-        norm_only,
+        mean_norm_only,
         norm_and_bias_mode,
         norm_strategy,
         minibatch_mode,
@@ -344,7 +332,7 @@ class TestBatchNormSPDMean:
             mean_type,
             mean_options,
             momentum=0.1,
-            norm_only=norm_only,
+            mean_norm_only=mean_norm_only,
             norm_and_bias_mode=norm_and_bias_mode,
             norm_strategy=norm_strategy,
             minibatch_mode=minibatch_mode,
@@ -375,16 +363,13 @@ class TestBatchNormSPDMean:
         assert not torch.isnan(X.grad).any()
         assert not torch.isinf(X.grad).any()
         assert is_symmetric(X.grad)
-        if norm_only:
+        if mean_norm_only:
             assert_close(
                 layer.Covbias, torch.eye(n_features, device=device, dtype=dtype)
             )
             assert not isinstance(layer.Covbias, torch.nn.Parameter)
             assert not layer.Covbias.requires_grad
             assert not is_parametrized(layer, "Covbias")
-            # no learnable bias among the parameters, and nothing got a gradient
-            assert all("Covbias" not in name for name, _ in layer.named_parameters())
-            assert all(p.grad is None for p in layer.parameters())
         else:
             # check Covbias gradient
             original_bias = layer.parametrizations.Covbias.original
@@ -447,7 +432,7 @@ class TestBatchNormSPDMean:
             mean_type,
             mean_options,
             momentum=0.1,
-            norm_only=False,
+            mean_norm_only=False,
             norm_and_bias_mode=norm_and_bias_mode,
             norm_strategy=norm_strategy,
             minibatch_mode=minibatch_mode,
@@ -529,7 +514,7 @@ class TestBatchNormSPDMean:
             mean_type,
             mean_options,
             momentum=0.1,
-            norm_only=False,
+            mean_norm_only=False,
             norm_and_bias_mode=norm_and_bias_mode,
             norm_strategy=norm_strategy,
             minibatch_mode=minibatch_mode,
@@ -598,7 +583,7 @@ class TestBatchNormSPDMean:
             mean_type,
             mean_options,
             momentum=0.1,
-            norm_only=False,
+            mean_norm_only=False,
             norm_and_bias_mode=norm_and_bias_mode,
             norm_strategy=norm_strategy,
             minibatch_mode=minibatch_mode,
@@ -680,7 +665,7 @@ class TestBatchNormSPDMean:
             ),
         ],
     )
-    @pytest.mark.parametrize("norm_only", [True, False])
+    @pytest.mark.parametrize("mean_norm_only", [True, False])
     @pytest.mark.parametrize("norm_and_bias_mode", ["whitening", "parallel_transport"])
     @pytest.mark.parametrize(
         "norm_strategy, minibatch_mode",
@@ -698,7 +683,7 @@ class TestBatchNormSPDMean:
         n_features,
         mean_type,
         mean_options,
-        norm_only,
+        mean_norm_only,
         norm_and_bias_mode,
         norm_strategy,
         minibatch_mode,
@@ -715,7 +700,7 @@ class TestBatchNormSPDMean:
             mean_type,
             mean_options,
             momentum=0.1,
-            norm_only=norm_only,
+            mean_norm_only=mean_norm_only,
             norm_and_bias_mode=norm_and_bias_mode,
             norm_strategy=norm_strategy,
             minibatch_mode=minibatch_mode,
@@ -733,7 +718,7 @@ class TestBatchNormSPDMean:
         assert f"mean_type={mean_type}" in repr_str
         assert f"mean_options={mean_options}" in repr_str
         assert f"momentum={0.1}" in repr_str
-        assert f"norm_only={norm_only}" in repr_str
+        assert f"mean_norm_only={mean_norm_only}" in repr_str
         assert f"norm_and_bias_mode={norm_and_bias_mode}" in repr_str
         assert f"norm_strategy={norm_strategy}" in repr_str
         assert f"minibatch_mode={minibatch_mode}" in repr_str
@@ -759,7 +744,7 @@ class TestBatchNormSPDMean:
             ),
         ],
     )
-    @pytest.mark.parametrize("norm_only", [True, False])
+    @pytest.mark.parametrize("mean_norm_only", [True, False])
     @pytest.mark.parametrize("norm_and_bias_mode", ["whitening", "parallel_transport"])
     @pytest.mark.parametrize(
         "norm_strategy, minibatch_mode",
@@ -777,7 +762,7 @@ class TestBatchNormSPDMean:
         n_features,
         mean_type,
         mean_options,
-        norm_only,
+        mean_norm_only,
         norm_and_bias_mode,
         norm_strategy,
         minibatch_mode,
@@ -794,7 +779,7 @@ class TestBatchNormSPDMean:
             mean_type,
             mean_options,
             momentum=0.1,
-            norm_only=norm_only,
+            mean_norm_only=mean_norm_only,
             norm_and_bias_mode=norm_and_bias_mode,
             norm_strategy=norm_strategy,
             minibatch_mode=minibatch_mode,

@@ -166,7 +166,7 @@ class BatchNormSPDBase(ABC, nn.Module):
         mean_type: str = "affine_invariant",
         mean_options: dict | None = None,
         momentum: float = 0.01,
-        norm_only: bool = False,
+        mean_norm_only: bool = False,
         norm_and_bias_mode: str = "whitening",
         norm_strategy: str = "classical",
         minibatch_mode: str = "constant",
@@ -201,8 +201,8 @@ class BatchNormSPDBase(ABC, nn.Module):
             Momentum for running mean update.
             Default is 0.01
 
-        norm_only : bool, optional
-            Whether to apply some bias or only perform normalization.
+        mean_norm_only : bool, optional
+            Whether to apply some bias or only perform normalization on the mean.
             Default is False
 
         norm_and_bias_mode : str, optional
@@ -275,7 +275,7 @@ class BatchNormSPDBase(ABC, nn.Module):
         self.mean_type = mean_type
         self.mean_options = mean_options
         self.momentum = momentum
-        self.norm_only = norm_only
+        self.mean_norm_only = mean_norm_only
         self.norm_and_bias_mode = norm_and_bias_mode
         self.norm_strategy = norm_strategy
         self.minibatch_mode = minibatch_mode
@@ -300,14 +300,8 @@ class BatchNormSPDBase(ABC, nn.Module):
         # initialize normalization parameters and running parameters
         self._init_norm_parameters()
 
-        if self.norm_only:
-            # no bias parameters, so no init of them
-            # no bias, also ensure not entering _post_optimizer_hook
-            self.is_dynamic = False
-            self._init_neutral_bias()
-        else:
-            # initialize bias parameters
-            self._init_bias_parameters()
+        # initialize bias parameters
+        self._init_bias_parameters()
 
         # initialize normalization and bias functions
         self._init_norm_and_bias()
@@ -349,18 +343,35 @@ class BatchNormSPDBase(ABC, nn.Module):
                 self.minibatch_mode
             ]
 
-    @abstractmethod
-    def _init_neutral_bias(self) -> None:
-        """
-        Set bias parameters as neutral parameters.
-        They need to be constant, i.e. require_grad must be False
-        """
-
-    @abstractmethod
     def _init_bias_parameters(self) -> None:
         """
         Initialize bias parameters and their parametrization
         """
+        if self.mean_norm_only:
+            # no mean bias, so reference point update does not make sense
+            self.is_dynamic = False
+            self.Covbias = torch.eye(
+                self.n_features,
+                dtype=self.dtype,
+                device=self.device,
+                requires_grad=False,
+            )
+        else:
+            self.Covbias = torch.nn.Parameter(
+                torch.eye(self.n_features, dtype=self.dtype, device=self.device)
+            )
+            # deal with parametrization
+            if self.parametrization_mode == "static":
+                self.spd_parametrization = SPDParametrization(
+                    self.n_features, mapping=self.parametrization
+                )
+            elif self.parametrization_mode == "dynamic":
+                self.spd_parametrization = SPDAdaptiveParametrization(
+                    self.n_features,
+                    initial_reference=self.Covbias.clone().detach(),
+                    mapping=self.parametrization,
+                )
+            register_parametrization(self, "Covbias", self.spd_parametrization)
 
     @abstractmethod
     def _init_norm_and_bias(self) -> None:
@@ -545,7 +556,7 @@ class BatchNormSPDBase(ABC, nn.Module):
             f"  mean_type={self.mean_type},\n"
             f"  mean_options={self.mean_options},\n"
             f"  momentum={self.momentum},\n"
-            f"  norm_only={self.norm_only},\n"
+            f"  mean_norm_only={self.mean_norm_only},\n"
             f"  norm_and_bias_mode={self.norm_and_bias_mode},\n"
             f"  norm_strategy={self.norm_strategy},\n"
             f"  minibatch_mode={self.minibatch_mode},\n"
@@ -591,7 +602,7 @@ class BatchNormSPDMean(BatchNormSPDBase):
         mean_type: str = "affine_invariant",
         mean_options: dict | None = None,
         momentum: float = 0.01,
-        norm_only: bool = False,
+        mean_norm_only: bool = False,
         norm_and_bias_mode: str = "whitening",
         norm_strategy: str = "classical",
         minibatch_mode: str = "constant",
@@ -627,8 +638,8 @@ class BatchNormSPDMean(BatchNormSPDBase):
             Momentum for running mean update.
             Default is 0.01
 
-        norm_only : bool, optional
-            Whether to apply some bias or only perform normalization.
+        mean_norm_only : bool, optional
+            Whether to apply some bias or only perform normalization on the mean.
             Default is False
 
         norm_and_bias_mode : str, optional
@@ -684,7 +695,7 @@ class BatchNormSPDMean(BatchNormSPDBase):
             mean_type=mean_type,
             mean_options=mean_options,
             momentum=momentum,
-            norm_only=norm_only,
+            mean_norm_only=mean_norm_only,
             norm_and_bias_mode=norm_and_bias_mode,
             norm_strategy=norm_strategy,
             minibatch_mode=minibatch_mode,
@@ -696,34 +707,6 @@ class BatchNormSPDMean(BatchNormSPDBase):
             device=device,
             dtype=dtype,
         )
-
-    def _init_neutral_bias(self) -> None:
-        """
-        Set bias parameters as neutral parameters
-        """
-        self.Covbias = torch.eye(
-            self.n_features, dtype=self.dtype, device=self.device, requires_grad=False
-        )
-
-    def _init_bias_parameters(self) -> None:
-        """
-        Initialize bias parameters and their parametrization
-        """
-        self.Covbias = torch.nn.Parameter(
-            torch.eye(self.n_features, dtype=self.dtype, device=self.device)
-        )
-        # deal with parametrization
-        if self.parametrization_mode == "static":
-            self.spd_parametrization = SPDParametrization(
-                self.n_features, mapping=self.parametrization
-            )
-        elif self.parametrization_mode == "dynamic":
-            self.spd_parametrization = SPDAdaptiveParametrization(
-                self.n_features,
-                initial_reference=self.Covbias.clone().detach(),
-                mapping=self.parametrization,
-            )
-        register_parametrization(self, "Covbias", self.spd_parametrization)
 
     def _init_norm_and_bias(self) -> None:
         """
@@ -861,7 +844,7 @@ class BatchNormSPDMean(BatchNormSPDBase):
             f"  mean_type={self.mean_type},\n"
             f"  mean_options={self.mean_options},\n"
             f"  momentum={self.momentum},\n"
-            f"  norm_only={self.norm_only},\n"
+            f"  mean_norm_only={self.mean_norm_only},\n"
             f"  norm_and_bias_mode={self.norm_and_bias_mode},\n"
             f"  norm_strategy={self.norm_strategy},\n"
             f"  minibatch_mode={self.minibatch_mode},\n"
@@ -896,7 +879,7 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
         mean_type: str = "affine_invariant",
         mean_options: dict | None = None,
         momentum: float = 0.01,
-        norm_only: bool = False,
+        mean_norm_only: bool = False,
         norm_and_bias_mode: str = "whitening",
         norm_strategy: str = "classical",
         minibatch_mode: str = "constant",
@@ -932,8 +915,9 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
             Momentum for running mean update.
             Default is 0.01
 
-        norm_only : bool, optional
-            Whether to apply some bias or only perform normalization.
+        mean_norm_only : bool, optional
+            Whether to apply some bias or only perform normalization on the mean.
+            Scalar variance is still normalized and biased in that case.
             Default is False
 
         norm_and_bias_mode : str, optional
@@ -989,7 +973,7 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
             mean_type=mean_type,
             mean_options=mean_options,
             momentum=momentum,
-            norm_only=norm_only,
+            mean_norm_only=mean_norm_only,
             norm_and_bias_mode=norm_and_bias_mode,
             norm_strategy=norm_strategy,
             minibatch_mode=minibatch_mode,
@@ -1030,17 +1014,6 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
                 "std_regularizer",
                 torch.tensor(1.0, dtype=self.dtype, device=self.device),
             )
-
-    def _init_neutral_bias(self) -> None:
-        """
-        Set bias parameters as neutral parameters
-        """
-        # init cov neutral bias from parent class
-        super()._init_neutral_bias()
-        # scalar variance bias to 1
-        self.stdScalarbias = torch.ones(
-            (), dtype=self.dtype, device=self.device, requires_grad=False
-        )
 
     def _init_bias_parameters(self) -> None:
         """
@@ -1193,7 +1166,7 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
             f"  mean_type={self.mean_type},\n"
             f"  mean_options={self.mean_options},\n"
             f"  momentum={self.momentum},\n"
-            f"  norm_only={self.norm_only},\n"
+            f"  mean_norm_only={self.mean_norm_only},\n"
             f"  norm_and_bias_mode={self.norm_and_bias_mode},\n"
             f"  norm_strategy={self.norm_strategy},\n"
             f"  minibatch_mode={self.minibatch_mode},\n"
@@ -1323,7 +1296,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         mean_type: str = "affine_invariant",
         mean_options: dict | None = None,
         momentum: float = 0.01,
-        # norm_only: bool = False,
+        mean_norm_only: bool = False,
         norm_and_bias_mode: str = "whitening",
         # norm_strategy: str = "classical",
         # minibatch_mode: str = "constant",
@@ -1362,10 +1335,10 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             Momentum for running mean and variance update.
             Default is 0.01
 
-        # norm_only : bool, optional
-        #     Whether to apply some bias or only perform normalization.
-        #     Default is False
-        #     NOT IMPLEMENTED HERE YET, TO RESTRUCTURE ANYWAY
+        mean_norm_only : bool, optional
+            Whether to apply some bias or only perform normalization on the mean.
+            The Fisher tensor is still both normalized and biased in that case.
+            Default is False
 
         norm_and_bias_mode : str, optional
             How normalization and bias is applied. Default is "whitening"
@@ -1465,7 +1438,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             mean_type=mean_type,
             mean_options=mean_options,
             momentum=momentum,
-            norm_only=False,
+            mean_norm_only=mean_norm_only,
             norm_and_bias_mode=norm_and_bias_mode,
             norm_strategy="classical",
             # minibatch_mode=minibatch_mode,
@@ -1598,33 +1571,13 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         X = self._transport_nonsym(self.running_whiteTensor, self.running_mean, mean)
         return _rank_k_sqrt_step(X, data_fisher_vec, self.tensor_adaptive_momentum)
 
-    def _init_neutral_bias(self) -> None:
-        """
-        Initialize neutral bias elements
-
-        Note to self: Before LogEig, shouldn't we still learn
-        a bias for the tensor and just not bias mean ? Appears more logical
-
-        rename norm_only as norm_only_mean
-        """
-        self.Covbias = torch.eye(
-            self.n_features, dtype=self.dtype, device=self.device, requires_grad=False
-        )
-        self.Tensorbias = torch.ones(
-            (self.dim,), dtype=self.dtype, device=self.device, requires_grad=False
-        )
-
     def _init_bias_parameters(self) -> None:
         """
         Initialize bias parameters
         """
-        self.Covbias = torch.nn.Parameter(
-            torch.eye(self.n_features, dtype=self.dtype, device=self.device)
-        )
-        self.cov_parametrization = SPDParametrization(
-            self.n_features, mapping=self.parametrization
-        )
-        register_parametrization(self, "Covbias", self.cov_parametrization)
+        # init cov bias from parent class
+        super()._init_bias_parameters()
+        # init tensor bias
         if self.tensor_format == "diagonal":
             self.Tensorbias = torch.nn.Parameter(
                 torch.ones((self.dim,), dtype=self.dtype, device=self.device)
