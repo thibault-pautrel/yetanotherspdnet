@@ -168,9 +168,10 @@ class TestMultivariateVariants:
             with torch.no_grad():
                 layer._update_running_parameters((mean_t, cov_t), (mean_b, cov_b))
                 new_mean = layer.running_mean
-                expected = (1 - layer.momentum) * layer.transport_tensor_fun(
+                step = max(layer.momentum, 1 / (layer.training_step + 1 + layer.prior_batches))
+                expected = (1 - step) * layer.transport_tensor_fun(
                     running_cov, running_mean, new_mean
-                ) + layer.momentum * layer.transport_tensor_fun(cov_b, mean_b, new_mean)
+                ) + step * layer.transport_tensor_fun(cov_b, mean_b, new_mean)
             assert_close(layer.running_covTensor, expected)
             layer.training_step += 1
 
@@ -196,6 +197,21 @@ class TestMultivariateVariants:
             assert torch.linalg.norm(grad) > 1e-8
             with torch.no_grad():
                 layer(X)
+
+    def test_warmup_is_plain_average(self, generator, dtype):
+        """LE, whitening, batch covariances of full rank: during the warm-up, the running
+        covariance is the plain average of the initial scale * I and of the batch covariances"""
+        n_features, n_matrices = 3, 20
+        layer = make_layer(n_features, MEANS[1], "whitening", ("full", "online", "batch"))
+        covs = []
+        with torch.no_grad():
+            for _ in range(5):
+                X = random_SPD(n_features, n_matrices, cond=10, dtype=dtype, generator=generator)
+                _, (_, cov_b), _ = layer._get_norm_parameters(X)
+                covs.append(cov_b)
+                layer(X)
+        prior = torch.diagonal(covs[0]).mean() * torch.eye(covs[0].shape[0], dtype=dtype)
+        assert_close(layer.running_covTensor, torch.stack([prior] + covs).mean(0))
 
     @pytest.mark.parametrize("mode", ["whitening", "parallel_transport"])
     def test_direct_fixed_point(self, mode, generator, dtype):

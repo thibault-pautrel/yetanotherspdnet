@@ -1,5 +1,6 @@
 from functools import partial
 
+import math
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -1386,7 +1387,10 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         tensor_direct_step : float | None, optional
             Step of the running update of the "direct" mode. Default is None, which means
             momentum / 2: then the slowest modes of X have the same memory as the running
-            covariance.
+            covariance. In the "online" and "direct" modes, the running steps are
+            max(momentum, 1 / (b + n0)) (resp. max(tensor_direct_step, 1 / (2 (b + n0)))) at
+            batch b, with n0 = ceil(dim / (batch size - 1)), and the running mean step is
+            max(momentum, 1 / b): a warm-up that averages the first batches.
 
         device: torch.device, optional
             Device on which to store the parameters.
@@ -1415,6 +1419,14 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         self.tensor_direct_step = (
             momentum / 2 if tensor_direct_step is None else tensor_direct_step
         )
+        # "online" and "direct" modes: warm-up of the running statistics. At batch b, the running
+        # mean moves with step max(momentum, 1 / b) and the running covariance with step
+        # max(momentum, 1 / (b + n0)): over the first 1 / momentum batches, they are plain
+        # averages of the batch means, and of the batch covariances and the initial scale * I,
+        # which counts as n0 = ceil(dim / rank of a batch covariance) batches (see _init_state)
+        self.running_warmup = (
+            tensor_format == "diagonal" and tensor_diagonal_mode == "online"
+        ) or (tensor_format == "full" and tensor_full_mode in ["online", "direct"])
 
         super().__init__(
             n_features=n_features,
@@ -1514,12 +1526,15 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             self.previous_mean = mean.detach()
         return CovTensor
 
-    def _init_state(self, mean: torch.Tensor, scale: torch.Tensor) -> None:
+    def _init_state(self, mean: torch.Tensor, scale: torch.Tensor, rank: int) -> None:
         """
         Initialize the state of the "online" and "direct" modes on the first batch:
         running mean at the batch mean, covariance scale * I (or inverse square root scale^{-1/2} * I),
         where scale is the mean variance of the batch Fisher vectors.
+        In the warm-up, the prior scale * I counts as dim / rank batches, rank being the rank
+        of a batch covariance, so that the running covariance stays well conditioned when rank < dim.
         """
+        self.prior_batches = math.ceil(self.dim / max(rank, 1))
         with torch.no_grad():
             self.running_mean = mean.detach().clone()
             if self.tensor_format == "diagonal":
@@ -1548,7 +1563,12 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
                 if self.tensor_format == "diagonal"
                 else torch.diagonal(CovTensor_batch).mean()
             )
-            self._init_state(mean, scale.detach())
+            rank = (
+                self.dim
+                if self.tensor_format == "diagonal"
+                else int(torch.linalg.matrix_rank(CovTensor_batch.detach(), hermitian=True))
+            )
+            self._init_state(mean, scale.detach(), rank)
         return (1 - self.tensor_adaptive_momentum) * self.transport_tensor_fun(
             self.running_covTensor, self.running_mean, mean
         ) + self.tensor_adaptive_momentum * CovTensor_batch
@@ -1583,7 +1603,9 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         n_samples = data_fisher_vec.shape[-2]
         if self.training_step == 0:
             self._init_state(
-                mean, (data_fisher_vec**2).sum().detach() / (n_samples * self.dim)
+                mean,
+                (data_fisher_vec**2).sum().detach() / (n_samples * self.dim),
+                min(n_samples - 1, self.dim),
             )
         X = self.transport_tensor_fun(self.running_invsqrtTensor, self.running_mean, mean)
         return self._direct_step(X, data_fisher_vec, self.tensor_adaptive_momentum / 2)
@@ -1743,10 +1765,15 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         parameters_batch : tuple[torch.Tensor, torch.Tensor] of shapes (n_features, n_features) and (dim,) or (dim, dim)
             SPD mean and covariance tensor of the batch of data
         """
+        step_mean, step = self.momentum, self.momentum
+        if self.running_warmup:
+            step_mean = max(step_mean, 1 / (self.training_step + 1))
+            step = max(step, 1 / (self.training_step + 1 + self.prior_batches))
+        # detach: the running mean must not carry the graph of the batch mean
         new_running_mean = self.geodesic_fun(
             self.running_mean.to(parameters_batch[0].device),
-            parameters_batch[0],
-            self.momentum,
+            parameters_batch[0].detach(),
+            step_mean,
         )
         if self.tensor_format == "full" and self.tensor_full_mode == "direct":
             # "direct": one step of size tensor_direct_step at the batch mean,
@@ -1754,14 +1781,16 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             X = self.transport_tensor_fun(
                 self.running_invsqrtTensor, self.running_mean, parameters_batch[0]
             )
-            X = self._direct_step(X, parameters_batch[1], self.tensor_direct_step)
+            X = self._direct_step(
+                X, parameters_batch[1], max(self.tensor_direct_step, step / 2)
+            )
             self.running_invsqrtTensor = self.transport_tensor_fun(
                 X, parameters_batch[0], new_running_mean
             )
         else:
-            self.running_covTensor = (1 - self.momentum) * self.transport_tensor_fun(
+            self.running_covTensor = (1 - step) * self.transport_tensor_fun(
                 self.running_covTensor, self.running_mean, new_running_mean
-            ) + self.momentum * self.transport_tensor_fun(
+            ) + step * self.transport_tensor_fun(
                 parameters_batch[1], parameters[0], new_running_mean
             )
         self.running_mean = new_running_mean
