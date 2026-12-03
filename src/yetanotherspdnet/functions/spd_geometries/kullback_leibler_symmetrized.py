@@ -159,6 +159,10 @@ def symmetrized_kullback_leibler_std_scalar(
     """
     Scalar standard deviation with respect to the symmetrized Kullback-Leibler divergence
 
+    The variance is the mean of 2 SKL(G, X) = tr(G^{-1} X) + tr(X^{-1} G) - 2 n_features,
+    with SKL(G, X) = KL(X||G) + KL(G||X). It agrees with the mean squared affine-invariant
+    distance to second order, and its gradient gives the Fisher vectors (-grad / 2).
+
     Parameters
     ----------
     data : torch.Tensor of shape (..., n_features, n_features)
@@ -180,13 +184,17 @@ def symmetrized_kullback_leibler_std_scalar(
     term2 = torch.einsum("...ik,ki->", data_inv, reference_point)
     # clamp to avoid small numerical errors yielding small negative variance
     return torch.sqrt(
-        torch.clamp((term1 + term2) / 2 / n_matrices - n_features, min=0.0)
+        torch.clamp((term1 + term2) / n_matrices - 2 * n_features, min=0.0)
     )
 
 
 class SymmetrizedKullbackLeiblerStdScalar(Function):
     """
     Scalar standard deviation with respect to the symmetrized Kullback-Leibler divergence
+
+    The variance is the mean of 2 SKL(G, X) = tr(G^{-1} X) + tr(X^{-1} G) - 2 n_features,
+    with SKL(G, X) = KL(X||G) + KL(G||X). It agrees with the mean squared affine-invariant
+    distance to second order, and its gradient gives the Fisher vectors (-grad / 2).
     """
 
     @staticmethod
@@ -218,7 +226,7 @@ class SymmetrizedKullbackLeiblerStdScalar(Function):
         term2 = torch.einsum("...ik,ki->", data_inv, reference_point)
         # clamp to avoid small numerical errors yielding small negative variance
         std_scalar = torch.sqrt(
-            torch.clamp((term1 + term2) / 2 / n_matrices - n_features, min=0.0)
+            torch.clamp((term1 + term2) / n_matrices - 2 * n_features, min=0.0)
         )
         ctx.n_matrices = n_matrices
         ctx.save_for_backward(data, reference_point, data_inv, G_inv, std_scalar)
@@ -250,14 +258,14 @@ class SymmetrizedKullbackLeiblerStdScalar(Function):
         grad_input_data = (
             grad_output
             * (G_inv - data_inv @ reference_point @ data_inv)
-            / 4
+            / 2
             / std_scalar
             / n_matrices
         )
         grad_input_G = (
             grad_output
             * arithmetic_mean(data_inv - G_inv @ data @ G_inv)
-            / 4
+            / 2
             / std_scalar
         )
         return grad_input_data, grad_input_G
@@ -268,6 +276,11 @@ def symmetrized_kullback_leibler_fisher_vector_affine_invariant_coordinates(
 ) -> torch.Tensor:
     """
     Fisher vectors of the symmetrized Kullback-Leibler divergence in coordinates w.r.t. affine-invariant geometry
+
+    The divergence is the sum SKL(G, X) = KL(X||G) + KL(G||X). Its negative gradient at G for the
+    affine-invariant metric is (X - G X^{-1} G) / 2, whose coordinates are
+    (G^{-1/2} X G^{-1/2} - G^{1/2} X^{-1} G^{1/2}) / 2. They agree with the affine-invariant
+    logarithm log(G^{-1/2} X G^{-1/2}) to first order, so that the return map is a retraction.
 
     Parameters
     ----------
@@ -286,7 +299,7 @@ def symmetrized_kullback_leibler_fisher_vector_affine_invariant_coordinates(
     G_sqrtm, G_inv_sqrtm, _, _ = sqrtm_and_inv_sqrtm_SPD(reference_point)
     data_transf1 = congruence_SPD(data, G_inv_sqrtm)
     data_transf2 = congruence_SPD(data_invm, G_sqrtm)
-    return sym_matrix_to_coordinates(data_transf1 - data_transf2) / 4
+    return sym_matrix_to_coordinates(data_transf1 - data_transf2) / 2
 
 
 def SymmetrizedKullbackLeiblerFisherVectorAffineInvariantCoordinates(
@@ -294,6 +307,11 @@ def SymmetrizedKullbackLeiblerFisherVectorAffineInvariantCoordinates(
 ) -> torch.Tensor:
     """
     Fisher vectors of the symmetrized Kullback-Leibler divergence in coordinates w.r.t. affine-invariant geometry
+
+    The divergence is the sum SKL(G, X) = KL(X||G) + KL(G||X). Its negative gradient at G for the
+    affine-invariant metric is (X - G X^{-1} G) / 2, whose coordinates are
+    (G^{-1/2} X G^{-1/2} - G^{1/2} X^{-1} G^{1/2}) / 2. They agree with the affine-invariant
+    logarithm log(G^{-1/2} X G^{-1/2}) to first order, so that the return map is a retraction.
 
     Parameters
     ----------
@@ -312,16 +330,16 @@ def SymmetrizedKullbackLeiblerFisherVectorAffineInvariantCoordinates(
     G_sqrtm, G_inv_sqrtm = SqrtmAndInvSqrtmSPD.apply(reference_point)
     data_transf1 = CongruenceSPD.apply(data, G_inv_sqrtm)
     data_transf2 = CongruenceSPD.apply(data_invm, G_sqrtm)
-    return SymMatrixToCoordinates.apply(data_transf1 - data_transf2) / 4
+    return SymMatrixToCoordinates.apply(data_transf1 - data_transf2) / 2
 
 
 # ------------------------------------------------------------------------------
 # Inverse of the Fisher vector map (return map used by the batch normalization)
 # ------------------------------------------------------------------------------
-# With M = G^{-1/2} X G^{-1/2}, the Fisher vector above is Z = (M - M^{-1}) / 4.
-# Solving M^2 - 4 Z M - I = 0 for the SPD root gives M = 2 Z + (I + 4 Z^2)^{1/2},
-# so X = G^{1/2} M G^{1/2}. This is exp(asinh(2 Z)) written without eigh of Z,
-# and it is the exact inverse of the Fisher vector map, for every symmetric Z.
+# With M = G^{-1/2} X G^{-1/2}, the Fisher vector above is Z = (M - M^{-1}) / 2.
+# Solving M^2 - 2 Z M - I = 0 for the SPD root gives M = Z + (I + Z^2)^{1/2} = exp(asinh(Z)),
+# so X = G^{1/2} M G^{1/2}. It is the exact inverse of the Fisher vector map, for every
+# symmetric Z, and a retraction: M = I + Z + Z^2 / 2 + O(Z^4), as the AI exponential to order 2.
 def symmetrized_kullback_leibler_exp_coordinates(
     data_coordinates: torch.Tensor, reference_point: torch.Tensor
 ) -> torch.Tensor:
@@ -345,7 +363,7 @@ def symmetrized_kullback_leibler_exp_coordinates(
     Z = sym_coordinates_to_matrix(data_coordinates, reference_point.shape[0])
     ZZ = Z @ Z
     Identity = torch.eye(Z.shape[-1], dtype=Z.dtype, device=Z.device)
-    M = 2 * Z + sqrtm_SPD(Identity + 2 * (ZZ + ZZ.transpose(-2, -1)))[0]
+    M = Z + sqrtm_SPD(Identity + (ZZ + ZZ.transpose(-2, -1)) / 2)[0]
     return coloring(M, reference_point)
 
 
@@ -372,5 +390,5 @@ def SymmetrizedKullbackLeiblerExpCoordinates(
     Z = SymCoordinatesToMatrix.apply(data_coordinates, reference_point.shape[0])
     ZZ = Z @ Z
     Identity = torch.eye(Z.shape[-1], dtype=Z.dtype, device=Z.device)
-    M = 2 * Z + SqrtmSPD.apply(Identity + 2 * (ZZ + ZZ.transpose(-2, -1)))
+    M = Z + SqrtmSPD.apply(Identity + (ZZ + ZZ.transpose(-2, -1)) / 2)
     return Coloring.apply(M, reference_point)

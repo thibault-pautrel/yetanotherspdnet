@@ -704,8 +704,7 @@ class TestSymmetrizedKullbackLeiblerStdScalar:
         expected = torch.sqrt(
             torch.sum((diagvals_X / diagvals_G) + (diagvals_G / diagvals_X))
             / n_matrices
-            / 2
-            - n_features
+            - 2 * n_features
         )
 
         assert_close(std_auto, expected)
@@ -760,8 +759,7 @@ class TestSymmetrizedKullbackLeiblerStdScalar:
         expected = torch.sqrt(
             torch.sum((diagvals_X / diagvals_G) + (diagvals_G / diagvals_X))
             / n_matrices
-            / 2
-            - n_features
+            - 2 * n_features
         )
 
         assert_close(std_auto, expected)

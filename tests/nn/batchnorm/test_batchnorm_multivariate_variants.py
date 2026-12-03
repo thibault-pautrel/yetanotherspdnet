@@ -17,7 +17,15 @@ from yetanotherspdnet.functions.spd_geometries.kullback_leibler_symmetrized impo
     symmetrized_kullback_leibler_exp_coordinates,
     symmetrized_kullback_leibler_fisher_vector_affine_invariant_coordinates,
 )
-from yetanotherspdnet.functions.spd_linalg import inv_sqrtm_SPD
+from yetanotherspdnet.functions.spd_geometries.affine_invariant import (
+    affine_invariant_log_coordinates,
+)
+from yetanotherspdnet.functions.spd_linalg import (
+    inv_sqrtm_SPD,
+    sqrtm_SPD,
+    sym_coordinates_to_matrix,
+    sym_matrix_to_coordinates,
+)
 from yetanotherspdnet.random.spd import random_SPD
 
 MEANS = [
@@ -83,6 +91,38 @@ class TestSymmetrizedKullbackLeiblerReturnMap:
         )
 
 
+class TestSymmetrizedKullbackLeiblerClosedForm:
+    def test_asinh_formula(self, generator, dtype):
+        """Return map = G^{1/2} exp(asinh(Z)) G^{1/2}, computed independently
+        with an eigendecomposition of Z"""
+        n_features = 5
+        G = random_SPD(n_features, 1, cond=10, dtype=dtype, generator=generator)
+        z = 2 * torch.randn(30, n_features * (n_features + 1) // 2, generator=generator, dtype=dtype)
+        Z = sym_coordinates_to_matrix(z, n_features)
+        w, U = torch.linalg.eigh(Z)
+        M = U @ torch.diag_embed(torch.exp(torch.asinh(w))) @ U.transpose(-2, -1)
+        G_sqrt = sqrtm_SPD(G)[0]
+        expected = G_sqrt @ M @ G_sqrt
+        assert_close(symmetrized_kullback_leibler_exp_coordinates(z, G), expected)
+        assert_close(SymmetrizedKullbackLeiblerExpCoordinates(z, G), expected)
+
+    def test_retraction(self, generator, dtype):
+        """R_G(xi) = exp_coordinates(svec(G^{-1/2} xi G^{-1/2}), G) = G + xi + O(|xi|^2),
+        and the Fisher vectors agree with the AI logarithm to first order"""
+        n_features = 4
+        G = random_SPD(n_features, 1, cond=10, dtype=dtype, generator=generator)
+        xi = torch.randn(n_features, n_features, generator=generator, dtype=dtype)
+        xi = (xi + xi.T) / 2
+        G_inv_sqrt = inv_sqrtm_SPD(G)[0]
+        for t in (1e-3, 1e-4):
+            z = sym_matrix_to_coordinates(G_inv_sqrt @ (t * xi) @ G_inv_sqrt)
+            R = symmetrized_kullback_leibler_exp_coordinates(z, G)
+            assert torch.linalg.norm((R - G) / t - xi) < 10 * t * torch.linalg.norm(xi)
+            ai = affine_invariant_log_coordinates(R, G)
+            skl = symmetrized_kullback_leibler_fisher_vector_affine_invariant_coordinates(R, G)
+            assert torch.linalg.norm(skl - ai) < 10 * t**2 * torch.linalg.norm(ai) / t
+
+
 class TestMultivariateVariants:
     @pytest.mark.parametrize("mean", MEANS)
     @pytest.mark.parametrize("mode", ["whitening", "parallel_transport"])
@@ -106,27 +146,56 @@ class TestMultivariateVariants:
 
     @pytest.mark.parametrize("mean", MEANS)
     @pytest.mark.parametrize("mode", ["whitening", "parallel_transport"])
-    def test_online_single_state(self, mean, mode, generator, dtype):
-        """The running covariance is the training estimate, transported to the new running mean"""
+    def test_online_regularized(self, mean, mode, generator, dtype):
+        """Training: running covariance transported to the batch mean, regularizing the batch one.
+        Inference: running covariance updated with step momentum."""
         n_features, n_matrices = 3, 20
         layer = make_layer(n_features, mean, mode, ("full", "online", "batch"))
         for _ in range(3):
             X = random_SPD(n_features, n_matrices, cond=10, dtype=dtype, generator=generator)
-            running_mean, running_cov = layer.running_mean.clone(), layer.running_covTensor.clone()
+            X.requires_grad = True
             first = layer.training_step == 0
             (mean_t, cov_t), (mean_b, cov_b), _ = layer._get_norm_parameters(X)
+            running_mean, running_cov = layer.running_mean.clone(), layer.running_covTensor.clone()
             if not first:
-                expected = (1 - layer.momentum) * layer.transport_tensor_fun(
+                a = layer.tensor_adaptive_momentum
+                expected = (1 - a) * layer.transport_tensor_fun(
                     running_cov, running_mean, mean_t
-                ) + layer.momentum * cov_b
+                ) + a * cov_b
                 assert_close(cov_t, expected)
+            # gradients flow through the batch covariance
+            assert cov_t.requires_grad
             with torch.no_grad():
                 layer._update_running_parameters((mean_t, cov_t), (mean_b, cov_b))
-            assert_close(
-                layer.running_covTensor,
-                layer.transport_tensor_fun(cov_t.detach(), mean_t, layer.running_mean),
-            )
+                new_mean = layer.running_mean
+                expected = (1 - layer.momentum) * layer.transport_tensor_fun(
+                    running_cov, running_mean, new_mean
+                ) + layer.momentum * layer.transport_tensor_fun(cov_b, mean_b, new_mean)
+            assert_close(layer.running_covTensor, expected)
             layer.training_step += 1
+
+    @pytest.mark.parametrize("mean", MEANS)
+    @pytest.mark.parametrize(
+        "variant",
+        [
+            ("diagonal", "ledoit_wolf", "batch"),
+            ("full", "ledoit_wolf", "batch"),
+            ("full", "adaptive", "batch"),
+        ]
+        + VARIANTS,
+    )
+    def test_backward_through_batch_statistics(self, mean, variant, generator, dtype):
+        """In training, the normalization tensor depends on the batch (gradients flow through it)"""
+        n_features, n_matrices = 3, 20
+        layer = make_layer(n_features, mean, "parallel_transport", variant)
+        for _ in range(2):
+            X = random_SPD(n_features, n_matrices, cond=10, dtype=dtype, generator=generator)
+            X.requires_grad = True
+            (_, tensor), _, _ = layer._get_norm_parameters(X)
+            (grad,) = torch.autograd.grad(tensor.sum(), X)
+            assert torch.linalg.norm(grad) > 1e-8
+            with torch.no_grad():
+                layer(X)
 
     @pytest.mark.parametrize("mode", ["whitening", "parallel_transport"])
     def test_direct_fixed_point(self, mode, generator, dtype):

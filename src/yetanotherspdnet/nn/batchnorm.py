@@ -1361,17 +1361,22 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             - "ledoit_wolf": shrunk batch covariance, running covariance for inference.
             - "adaptive": moving average attached to the previous batch mean,
               running covariance for inference.
-            - "online": single state (running mean, running covariance) for training
-              and inference. In training, the running covariance is transported to the
-              batch mean and averaged with the batch covariance (step momentum).
-              The result normalizes the batch, then is transported to the new running mean.
+            - "online": same as "adaptive", but the memory is the running covariance,
+              so there is a single state (running mean, running covariance).
+              In training, the running covariance is transported to the batch mean and
+              regularizes the batch covariance (weight tensor_adaptive_momentum on the batch).
+              The running covariance is updated as in the other modes (step momentum).
             - "direct": same as "online", but the state is an estimate X of the inverse
-              square root C^{-1/2} (no eigendecomposition). In training, X is transported
-              to the batch mean and updated by one step of
-              X <- X - step * sym((X C_batch X - I) X), then transported to the new running mean.
+              square root C^{-1/2} (no eigendecomposition). X is transported to the batch
+              mean, and one step of X <- X - step * sym((X C_batch X - I) X) gives
+              the normalization (step tensor_adaptive_momentum / 2, gradients flow through
+              C_batch) and the new state (step tensor_direct_step, then transported to the
+              new running mean).
 
         tensor_adaptive_momentum : float, optional
             Default is 0.1
+            Weight of the batch statistics in training for the "adaptive", "online"
+            and "direct" modes (the memory acts as a regularizer of the batch estimate).
 
         tensor_diagonal_mode : str, optional
             Used when tensor_format is "diagonal". Default is "batch".
@@ -1379,8 +1384,9 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             (moving average of the variances with step momentum, single state as in "online").
 
         tensor_direct_step : float | None, optional
-            Step of the "direct" mode. Default is None, which means momentum / 2:
-            then the slowest modes of X have the same memory as the "online" average.
+            Step of the running update of the "direct" mode. Default is None, which means
+            momentum / 2: then the slowest modes of X have the same memory as the running
+            covariance.
 
         device: torch.device, optional
             Device on which to store the parameters.
@@ -1409,10 +1415,6 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         self.tensor_direct_step = (
             momentum / 2 if tensor_direct_step is None else tensor_direct_step
         )
-        # "online" and "direct" keep a single state, used both in training and inference
-        self.single_state = (
-            tensor_format == "diagonal" and tensor_diagonal_mode == "online"
-        ) or (tensor_format == "full" and tensor_full_mode in ["online", "direct"])
 
         super().__init__(
             n_features=n_features,
@@ -1512,9 +1514,9 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             self.previous_mean = mean.detach()
         return CovTensor
 
-    def _init_single_state(self, mean: torch.Tensor, scale: torch.Tensor) -> None:
+    def _init_state(self, mean: torch.Tensor, scale: torch.Tensor) -> None:
         """
-        Initialize the single state of the "online" and "direct" modes on the first batch:
+        Initialize the state of the "online" and "direct" modes on the first batch:
         running mean at the batch mean, covariance scale * I (or inverse square root scale^{-1/2} * I),
         where scale is the mean variance of the batch Fisher vectors.
         """
@@ -1537,7 +1539,8 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         """
         Auxiliary function for the "online" covariance tensor of Fisher vectors.
         Same as the adaptive update, but the memory is the running covariance,
-        transported from the running mean to the batch mean.
+        transported from the running mean to the batch mean. Gradients flow through
+        the batch covariance, the memory acts as a regularizer.
         """
         if self.training_step == 0:
             scale = (
@@ -1545,38 +1548,45 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
                 if self.tensor_format == "diagonal"
                 else torch.diagonal(CovTensor_batch).mean()
             )
-            self._init_single_state(mean, scale.detach())
-        return (1 - self.momentum) * self.transport_tensor_fun(
+            self._init_state(mean, scale.detach())
+        return (1 - self.tensor_adaptive_momentum) * self.transport_tensor_fun(
             self.running_covTensor, self.running_mean, mean
-        ) + self.momentum * CovTensor_batch
+        ) + self.tensor_adaptive_momentum * CovTensor_batch
 
-    def get_norm_invsqrt_direct(
-        self, data_fisher_vec: torch.Tensor, mean: torch.Tensor
+    def _direct_step(
+        self, X: torch.Tensor, data_fisher_vec: torch.Tensor, step: float
     ) -> torch.Tensor:
         """
-        Auxiliary function for the "direct" mode: one step on the inverse square root.
+        One step on the inverse square root of the batch covariance.
 
-        With X the running inverse square root transported to the batch mean and
-        C_batch = S^T S / n the batch covariance of the Fisher vectors S (n x dim),
+        With C_batch = S^T S / n the batch covariance of the Fisher vectors S (n x dim),
         the step is X - step * sym((X C_batch X - I) X), i.e. a Riemannian gradient
         step on f(X) = tr(X C_batch X) / 2 - log det X, whose minimizer is C_batch^{-1/2}.
         It is a damped Newton-Schulz step and costs O(n dim^2).
         The step is capped at 1 / (1 + ||X C_batch X||) to avoid overshooting.
         """
         n_samples = data_fisher_vec.shape[-2]
+        V = X @ data_fisher_vec.transpose(-2, -1) / n_samples**0.5  # V V^T = X C_batch X
+        with torch.no_grad():
+            step = min(step, 1 / (1 + torch.linalg.matrix_norm(V, ord=2).item() ** 2))
+        U = V @ (V.transpose(-2, -1) @ X) - X
+        return X - step * 0.5 * (U + U.transpose(-2, -1))
+
+    def get_norm_invsqrt_direct(
+        self, data_fisher_vec: torch.Tensor, mean: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Auxiliary function for the "direct" mode: the running inverse square root,
+        transported to the batch mean, regularizes one step towards C_batch^{-1/2}
+        (step tensor_adaptive_momentum / 2). Gradients flow through C_batch.
+        """
+        n_samples = data_fisher_vec.shape[-2]
         if self.training_step == 0:
-            self._init_single_state(
+            self._init_state(
                 mean, (data_fisher_vec**2).sum().detach() / (n_samples * self.dim)
             )
         X = self.transport_tensor_fun(self.running_invsqrtTensor, self.running_mean, mean)
-        V = X @ data_fisher_vec.transpose(-2, -1) / n_samples**0.5  # V V^T = X C_batch X
-        with torch.no_grad():
-            step = min(
-                self.tensor_direct_step,
-                1 / (1 + torch.linalg.matrix_norm(V, ord=2).item() ** 2),
-            )
-        U = V @ (V.transpose(-2, -1) @ X) - X
-        return X - step * 0.5 * (U + U.transpose(-2, -1))
+        return self._direct_step(X, data_fisher_vec, self.tensor_adaptive_momentum / 2)
 
     def _init_neutral_bias(self) -> None:
         """
@@ -1738,16 +1748,16 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             parameters_batch[0],
             self.momentum,
         )
-        if self.single_state:
-            # "online" / "direct": the tensor used for normalization already contains the
-            # running memory, it is only transported from the batch mean to the new running mean
-            new_running_tensor = self.transport_tensor_fun(
-                parameters[1].detach(), parameters[0], new_running_mean
+        if self.tensor_format == "full" and self.tensor_full_mode == "direct":
+            # "direct": one step of size tensor_direct_step at the batch mean,
+            # from the running inverse square root, then transport to the new running mean
+            X = self.transport_tensor_fun(
+                self.running_invsqrtTensor, self.running_mean, parameters_batch[0]
             )
-            if self.tensor_format == "full" and self.tensor_full_mode == "direct":
-                self.running_invsqrtTensor = new_running_tensor
-            else:
-                self.running_covTensor = new_running_tensor
+            X = self._direct_step(X, parameters_batch[1], self.tensor_direct_step)
+            self.running_invsqrtTensor = self.transport_tensor_fun(
+                X, parameters_batch[0], new_running_mean
+            )
         else:
             self.running_covTensor = (1 - self.momentum) * self.transport_tensor_fun(
                 self.running_covTensor, self.running_mean, new_running_mean
