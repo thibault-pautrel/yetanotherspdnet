@@ -1,3 +1,4 @@
+import math
 from functools import partial
 
 from abc import ABC, abstractmethod
@@ -42,7 +43,12 @@ from yetanotherspdnet.functions.spd_geometries.log_euclidean import (
     LogEuclideanParalleTransportSPD,
     LogEuclideanStdScalar,
 )
-from yetanotherspdnet.functions.spd_linalg import InvSqrtmSPD
+from yetanotherspdnet.functions.spd_linalg import (
+    InvSqrtmSPD,
+    eigh_operation,
+    eigh_operation_grad,
+    sym_kron_coordinates_action,
+)
 
 from ..functions.spd_geometries.affine_invariant import (
     AffineInvariantCoordinatesTransport,
@@ -53,6 +59,7 @@ from ..functions.spd_geometries.affine_invariant import (
     AffineInvariantParallelTransport,
     AffineInvariantParallelTransportCoordinates,
     AffineInvariantParallelTransportTangentTensor,
+    AffineInvariantParallelTransportTransformationCoordinates,
     AffineInvariantStdScalar,
 )
 from .parametrizations import (
@@ -1185,6 +1192,88 @@ def _transport_fun_identity(
     return tensor
 
 
+def _rank_k_inv_sqrt_fun(eigvals: torch.Tensor, weight: float) -> torch.Tensor:
+    """
+    f(mu) = ((1 - weight + weight mu)^{-1/2} - (1 - weight)^{-1/2}) / mu,
+    written without division by mu so that it is also defined at mu = 0
+    """
+    a, c = 1 - weight + weight * eigvals, 1 - weight
+    return -weight / (a * math.sqrt(c) + c * torch.sqrt(a))
+
+
+def _rank_k_inv_sqrt_deriv(eigvals: torch.Tensor, weight: float) -> torch.Tensor:
+    """
+    Derivative of _rank_k_inv_sqrt_fun
+    """
+    a, c = 1 - weight + weight * eigvals, 1 - weight
+    h = a * math.sqrt(c) + c * torch.sqrt(a)
+    return weight**2 * (math.sqrt(c) + c / (2 * torch.sqrt(a))) / h**2
+
+
+class _RankKInvSqrtFactor(torch.autograd.Function):
+    """
+    f(G) for the Gram matrix G = Y^T Y, with f = _rank_k_inv_sqrt_fun, so that
+    ((1 - weight) I + weight Y Y^T)^{-1/2} = (1 - weight)^{-1/2} I + Y f(Y^T Y) Y^T.
+    G always has the eigenvalue 0 (centered Fisher vectors), possibly repeated:
+    the backward uses eigh_operation_grad, which stays bounded in that case
+    """
+
+    @staticmethod
+    def forward(ctx, gram: torch.Tensor, weight: float) -> torch.Tensor:
+        eigvals, eigvecs = torch.linalg.eigh(gram)
+        ctx.save_for_backward(eigvals, eigvecs)
+        ctx.weight = weight
+        return eigh_operation(
+            eigvals, eigvecs, partial(_rank_k_inv_sqrt_fun, weight=weight)
+        )
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+        eigvals, eigvecs = ctx.saved_tensors
+        grad_input = eigh_operation_grad(
+            grad_output,
+            eigvals,
+            eigvecs,
+            partial(_rank_k_inv_sqrt_fun, weight=ctx.weight),
+            partial(_rank_k_inv_sqrt_deriv, weight=ctx.weight),
+        )
+        return grad_input, None
+
+
+def _rank_k_whitening_update(
+    W: torch.Tensor, data_fisher_vec: torch.Tensor, weight: float
+) -> torch.Tensor:
+    """
+    Update of a whitening matrix W of C (W C W^T = I) into a whitening matrix of
+    (1 - weight) C + weight C_batch, with C_batch the sample covariance of data_fisher_vec.
+    It is H^{-1/2} W, with H = (1 - weight) I + weight Y Y^T and
+    Y = W S^T / sqrt(n_samples - 1), S the centered Fisher vectors.
+    Only an eigendecomposition of the (n_samples, n_samples) matrix Y^T Y is needed.
+    The result is R C'^{-1/2} with R orthogonal, not the symmetric C'^{-1/2}
+
+    Parameters
+    ----------
+    W : torch.Tensor of shape (dim, dim)
+        Whitening matrix of C
+
+    data_fisher_vec : torch.Tensor of shape (n_samples, dim)
+        Fisher vectors of the batch
+
+    weight : float
+        Weight of the batch covariance, in [0, 1)
+
+    Returns
+    -------
+    W_new : torch.Tensor of shape (dim, dim)
+        Whitening matrix of (1 - weight) C + weight C_batch
+    """
+    n_samples = data_fisher_vec.shape[-2]
+    S = data_fisher_vec - data_fisher_vec.mean(dim=-2, keepdim=True)
+    Y = W @ S.T / math.sqrt(n_samples - 1)
+    F = _RankKInvSqrtFactor.apply(Y.T @ Y, weight)
+    return W / math.sqrt(1 - weight) + Y @ (F @ (Y.T @ W))
+
+
 class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
     _FISHER_VEC_FUNS = {
         "affine_invariant": AffineInvariantLogCoordinates,
@@ -1324,9 +1413,18 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
 
         tensor_full_mode : str, optional
             Default is "ledoit_wolf"
-            Choices are "ledoit_wolf" and "adaptive"
+            Choices are "ledoit_wolf", "adaptive", "adaptive_running" and "sqrt".
+            With "adaptive_running" and "sqrt", the covariance tensor used in training is
+            (1 - tensor_adaptive_momentum) * C + tensor_adaptive_momentum * C_batch,
+            with C the running covariance tensor transported to the batch mean.
+            "sqrt" stores and updates a whitening matrix of C instead of C,
+            without (dim, dim) eigenvalue decomposition (see _rank_k_whitening_update).
+            For all full modes, the running parameters are initialized on the first batch
+            and, during the first batches, updated with a step larger than momentum
+            (see _init_running_full)
 
         tensor_adaptive_momentum : float, optional
+            Weight of the batch covariance tensor in "adaptive", "adaptive_running" and "sqrt".
             Default is 0.1
 
         device: torch.device, optional
@@ -1343,11 +1441,13 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             f"expected tensor_format in ['diagonal', 'full'], got {tensor_format}"
         )
         self.tensor_format = tensor_format
-        assert tensor_full_mode in ["ledoit_wolf", "adaptive"], (
-            f"expected tensor_full_mode in ['ledoit-wolf', 'adaptive'], got {tensor_full_mode}"
+        full_modes = ["ledoit_wolf", "adaptive", "adaptive_running", "sqrt"]
+        assert tensor_full_mode in full_modes, (
+            f"expected tensor_full_mode in {full_modes}, got {tensor_full_mode}"
         )
         self.tensor_full_mode = tensor_full_mode
         self.tensor_adaptive_momentum = tensor_adaptive_momentum
+        self.is_sqrt = tensor_format == "full" and tensor_full_mode == "sqrt"
 
         super().__init__(
             n_features=n_features,
@@ -1404,11 +1504,59 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
                     "CovTensor_adaptive",
                     torch.eye(self.dim, dtype=self.dtype, device=self.device),
                 )
+            elif self.tensor_full_mode == "adaptive_running":
+                self.var_fun = SampleCovariance.apply
+                self.get_norm_var = self.get_norm_var_adaptive_running
+            elif self.tensor_full_mode == "sqrt":
+                # the update needs the Fisher vectors, not their covariance
+                self.var_fun = _identity
+                self.get_norm_var = self.get_norm_var_sqrt
+                # running whitening matrix, stored as (running_rotation, running_whiteTensor),
+                # see _tensor_norm_white
+                self.register_buffer(
+                    "running_whiteTensor",
+                    torch.eye(self.dim, dtype=self.dtype, device=self.device),
+                )
+                self.register_buffer(
+                    "running_rotation",
+                    torch.eye(self.n_features, dtype=self.dtype, device=self.device),
+                )
             # set running tensor
+            if not self.is_sqrt:
+                self.register_buffer(
+                    "running_covTensor",
+                    torch.eye(self.dim, dtype=self.dtype, device=self.device),
+                )
+            # for the warm-up: number of batches seen and number of batches
+            # given to the initial running covariance tensor (set on the first batch)
             self.register_buffer(
-                "running_covTensor",
-                torch.eye(self.dim, dtype=self.dtype, device=self.device),
+                "num_batches_tracked", torch.tensor(0, device=self.device)
             )
+            self.register_buffer("prior_batches", torch.tensor(0, device=self.device))
+
+    def _init_running_full(
+        self, data_fisher_vec: torch.Tensor, mean: torch.Tensor
+    ) -> None:
+        """
+        Initialize running parameters on the first batch (full tensor format).
+        The running mean is the batch mean and the running covariance tensor is m0 * I,
+        with m0 = tr(C_batch) / dim, counted as n0 = ceil(dim / (n_samples - 1)) batches.
+        Afterwards, at batch b, the running mean is updated with step max(momentum, 1 / b),
+        the running covariance tensor with step max(momentum, 1 / (b + n0)),
+        and the "adaptive" tensor with step max(tensor_adaptive_momentum, 1 / (b + n0))
+        """
+        n_samples = data_fisher_vec.shape[-2]
+        self.prior_batches.fill_(math.ceil(self.dim / max(n_samples - 1, 1)))
+        m0 = SampleVariance.apply(data_fisher_vec).mean()
+        eye = torch.eye(self.dim, dtype=self.dtype, device=mean.device)
+        self.running_mean = mean.clone()
+        if self.is_sqrt:
+            self.running_whiteTensor = eye / torch.sqrt(m0)
+        else:
+            self.running_covTensor = m0 * eye
+        if self.tensor_full_mode == "adaptive":
+            self.CovTensor_adaptive = m0 * eye
+            self.previous_mean = mean.clone()
 
     def get_norm_var_identity(
         self, CovTensor_batch: torch.Tensor, mean: torch.Tensor
@@ -1424,13 +1572,54 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         """
         Auxiliary function for computing adaptive covariance tensor of Fisher vectors
         """
-        CovTensor = (1 - self.tensor_adaptive_momentum) * self.transport_tensor_fun(
+        n_batches = self.num_batches_tracked.item() + 1 + self.prior_batches.item()
+        step = max(self.tensor_adaptive_momentum, 1 / n_batches)
+        CovTensor = (1 - step) * self.transport_tensor_fun(
             self.CovTensor_adaptive, self.previous_mean, mean
-        ) + self.tensor_adaptive_momentum * CovTensor_batch
+        ) + step * CovTensor_batch
         with torch.no_grad():
             self.CovTensor_adaptive = CovTensor.detach()
             self.previous_mean = mean.detach()
         return CovTensor
+
+    def get_norm_var_adaptive_running(
+        self, CovTensor_batch: torch.Tensor, mean: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Auxiliary function for computing adaptive covariance tensor of Fisher vectors,
+        with the running covariance tensor as memory
+        """
+        return (1 - self.tensor_adaptive_momentum) * self.transport_tensor_fun(
+            self.running_covTensor, self.running_mean, mean
+        ) + self.tensor_adaptive_momentum * CovTensor_batch
+
+    def _transport_rotation(
+        self, reference_point: torch.Tensor, new_point: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Orthogonal matrix Q such that the transport of the covariance tensor
+        from reference_point to new_point acts on coordinates as vech(Z) -> vech(Q Z Q^T)
+        """
+        if self.transport_tensor_fun is _transport_fun_identity:
+            return torch.eye(self.n_features, dtype=self.dtype, device=new_point.device)
+        return AffineInvariantParallelTransportTransformationCoordinates(
+            reference_point, new_point
+        )
+
+    def get_norm_var_sqrt(
+        self, data_fisher_vec: torch.Tensor, mean: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Auxiliary function for computing the whitening matrix of the adaptive covariance
+        tensor of Fisher vectors, with the running covariance tensor as memory.
+        It is returned as (P, M), see _tensor_norm_white
+        """
+        P = self._transport_rotation(self.running_mean, mean) @ self.running_rotation
+        data_fisher_vec_ref = sym_kron_coordinates_action(data_fisher_vec, P.T)
+        M = _rank_k_whitening_update(
+            self.running_whiteTensor, data_fisher_vec_ref, self.tensor_adaptive_momentum
+        )
+        return P, M
 
     def _init_bias_parameters(self) -> None:
         """
@@ -1462,7 +1651,10 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             self.tensor_bias_fun = self._tensor_bias_diagonal
             self.coordinates_transport_fun = _transport_fun_identity
         elif self.tensor_format == "full":
-            self.tensor_norm_fun = self._tensor_norm_full
+            # "sqrt": the normalization parameter is already a whitening matrix
+            self.tensor_norm_fun = (
+                self._tensor_norm_white if self.is_sqrt else self._tensor_norm_full
+            )
             self.tensor_bias_fun = self._tensor_bias_full
             if self.norm_and_bias_mode == "whitening":
                 self.coordinates_transport_fun = _transport_fun_identity
@@ -1486,8 +1678,34 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         """
         Normalize Fisher vectors with full tensor
         """
-        CovTensor_inv_sqrtm = InvSqrtmSPD.apply(CovTensor)
+        if CovTensor is self.running_covTensor:
+            CovTensor_inv_sqrtm = self._running_inv_sqrtm()
+        else:
+            CovTensor_inv_sqrtm = InvSqrtmSPD.apply(CovTensor)
         return data @ CovTensor_inv_sqrtm.T
+
+    @torch.no_grad()
+    def _running_inv_sqrtm(self) -> torch.Tensor:
+        """
+        Inverse square root of the running covariance, recomputed only when it changes
+        (new tensor after an update or a device change, in-place copy by load_state_dict)
+        """
+        C = self.running_covTensor
+        cache = getattr(self, "_inv_sqrtm_cache", None)
+        if cache is None or cache[0] is not C or cache[1] != C._version:
+            self._inv_sqrtm_cache = (C, C._version, InvSqrtmSPD.apply(C))
+        return self._inv_sqrtm_cache[2]
+
+    def _tensor_norm_white(
+        self, data: torch.Tensor, WhiteTensor: tuple[torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor:
+        """
+        Normalize Fisher vectors with the whitening matrix T_P M T_P^T, with WhiteTensor = (P, M)
+        and T_P the action vech(Z) -> vech(P Z P^T) of the orthogonal matrix P
+        """
+        P, M = WhiteTensor
+        data_ref = sym_kron_coordinates_action(data, P.T)
+        return sym_kron_coordinates_action(data_ref @ M.T, P)
 
     def _tensor_bias_diagonal(
         self, data: torch.Tensor, Tensorbias: torch.Tensor
@@ -1534,6 +1752,9 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         mean = self.get_norm_mean(mean_batch)
         # compute Fisher vectors
         data_fisher_vec = self.fisher_vec_fun(data, mean)
+        if self.tensor_format == "full" and self.num_batches_tracked == 0:
+            with torch.no_grad():
+                self._init_running_full(data_fisher_vec, mean)
         # compute CovTensor
         covtensor_batch = self.var_fun(data_fisher_vec)
         covtensor = self.get_norm_var(covtensor_batch, mean)
@@ -1551,20 +1772,44 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         ----------
         parameters : tuple[torch.Tensor, torch.Tensor] of shapes (n_features, n_features) and (dim,) or (dim, dim)
             SPD mean and covariance tensor used for normalization
+            (whitening matrix as (P, M) in "sqrt" mode)
 
         parameters_batch : tuple[torch.Tensor, torch.Tensor] of shapes (n_features, n_features) and (dim,) or (dim, dim)
             SPD mean and covariance tensor of the batch of data
+            (Fisher vectors of shape (n_samples, dim) in "sqrt" mode)
         """
+        step_mean, step = self.momentum, self.momentum
+        if self.tensor_format == "full":
+            # warm-up, see _init_running_full
+            n_batches = self.num_batches_tracked.item() + 1
+            step_mean = max(self.momentum, 1 / n_batches)
+            step = max(self.momentum, 1 / (n_batches + self.prior_batches.item()))
+            self.num_batches_tracked += 1
+        # detach: with step 1, the geometric_arithmetic_harmonic curve returns
+        # the batch mean itself, with its graph
         new_running_mean = self.geodesic_fun(
             self.running_mean.to(parameters_batch[0].device),
-            parameters_batch[0],
-            self.momentum,
+            parameters_batch[0].detach(),
+            step_mean,
         )
-        self.running_covTensor = (1 - self.momentum) * self.transport_tensor_fun(
-            self.running_covTensor, self.running_mean, new_running_mean
-        ) + self.momentum * self.transport_tensor_fun(
-            parameters_batch[1], parameters[0], new_running_mean
-        )
+        if self.is_sqrt:
+            # update at the batch mean, in the reference frame of running_whiteTensor,
+            # then transport to the new running mean, which only changes running_rotation
+            P = parameters[1][0]
+            data_fisher_vec_ref = sym_kron_coordinates_action(parameters_batch[1], P.T)
+            self.running_whiteTensor = _rank_k_whitening_update(
+                self.running_whiteTensor, data_fisher_vec_ref, step
+            )
+            R = self._transport_rotation(parameters[0], new_running_mean) @ P
+            # orthogonal polar factor, against the accumulation of rounding errors
+            U, _, Vh = torch.linalg.svd(R)
+            self.running_rotation = U @ Vh
+        else:
+            self.running_covTensor = (1 - step) * self.transport_tensor_fun(
+                self.running_covTensor, self.running_mean, new_running_mean
+            ) + step * self.transport_tensor_fun(
+                parameters_batch[1], parameters[0], new_running_mean
+            )
         self.running_mean = new_running_mean
 
     def _get_running_parameters(
@@ -1574,7 +1819,11 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         Get running parameters
         """
         running_mean = self.running_mean
-        running_covTensor = self.running_covTensor
+        running_covTensor = (
+            (self.running_rotation, self.running_whiteTensor)
+            if self.is_sqrt
+            else self.running_covTensor
+        )
         # compute Fisher vectors
         data_fisher_vec = self.fisher_vec_fun(data, running_mean)
         return (running_mean, running_covTensor), data_fisher_vec
