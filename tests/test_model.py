@@ -7,6 +7,7 @@ from torch.testing import assert_close
 from yetanotherspdnet.model import SPDnet
 from yetanotherspdnet.nn.base import BiMap, LogEig, ReEig, Vec, Vech
 from yetanotherspdnet.nn.batchnorm import (
+    BatchNormSPDDomain,
     BatchNormSPDMean,
     BatchNormSPDMeanScalarVariance,
 )
@@ -203,7 +204,9 @@ class TestSPDnet:
         assert reeig_count == len(hidden_layers)
         assert logeig_count == 1
 
-    @pytest.mark.parametrize("batchnorm_type", ["mean_only", "mean_var_scalar"])
+    @pytest.mark.parametrize(
+        "batchnorm_type", ["mean_only", "mean_var_scalar", "mean_var_multivariate"]
+    )
     def test_layer_count_with_batchnorm(self, batchnorm_type, device, dtype, generator):
         """Test layer count with batch normalization"""
         hidden_layers = [8, 6]
@@ -224,7 +227,9 @@ class TestSPDnet:
         assert len(model.spdnet_layers) == expected_layers
 
     @pytest.mark.parametrize("vec_type", ["vec", "vech"])
-    @pytest.mark.parametrize("batchnorm_type", ["mean_only", "mean_var_scalar"])
+    @pytest.mark.parametrize(
+        "batchnorm_type", ["mean_only", "mean_var_scalar", "mean_var_multivariate"]
+    )
     def test_backward_pass(self, vec_type, batchnorm_type, device, dtype, generator):
         """Test that gradients flow through the network"""
         model = SPDnet(
@@ -256,6 +261,59 @@ class TestSPDnet:
         for name, param in model.named_parameters():
             if param.requires_grad:
                 assert param.grad is not None, f"Parameter {name} has no gradient"
+
+    @pytest.mark.parametrize("bias_mode", ["shared", "domain"])
+    @pytest.mark.parametrize(
+        "batchnorm_type, tensor_format, tensor_full_mode",
+        [
+            ("mean_var_scalar", "diagonal", "ledoit_wolf"),
+            ("mean_var_multivariate", "full", "adaptive_running"),
+            ("mean_var_multivariate", "full", "sqrt"),
+        ],
+    )
+    def test_batchnorm_domains(
+        self,
+        batchnorm_type,
+        tensor_format,
+        tensor_full_mode,
+        bias_mode,
+        device,
+        dtype,
+        generator,
+    ):
+        """Test domain-specific batch normalization"""
+        model = SPDnet(
+            input_dim=10,
+            hidden_layers_size=[8, 6],
+            output_dim=3,
+            batchnorm=True,
+            batchnorm_type=batchnorm_type,
+            batchnorm_norm_and_bias_mode="parallel_transport",
+            batchnorm_tensor_format=tensor_format,
+            batchnorm_tensor_full_mode=tensor_full_mode,
+            batchnorm_n_domains=2,
+            batchnorm_bias_mode=bias_mode,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        )
+        batchnorm_count = sum(
+            1 for layer in model.spdnet_layers if isinstance(layer, BatchNormSPDDomain)
+        )
+        assert batchnorm_count == len(model.hidden_layers_size)
+
+        X = random_SPD(10, 8, device=device, dtype=dtype, generator=generator)
+        domains = torch.tensor([0, 1] * 4, device=device)
+        output = model(X, domains)
+        assert output.shape == (8, 3)
+        output.sum().backward()
+        for name, param in model.named_parameters():
+            assert param.grad is not None, f"Parameter {name} has no gradient"
+
+        model.eval()
+        with torch.no_grad():
+            assert model(X, domains).shape == (8, 3)
+            assert model.get_last_tensor(X, domains).shape == (8, 6, 6)
 
     def test_parameter_count(self, device, dtype, generator):
         """Test that model has expected number of parameters"""
@@ -606,7 +664,9 @@ class TestSPDnet:
 
         assert output.shape == (batch_size, 3)
 
-    @pytest.mark.parametrize("batchnorm_type", ["mean_only", "mean_var_scalar"])
+    @pytest.mark.parametrize(
+        "batchnorm_type", ["mean_only", "mean_var_scalar", "mean_var_multivariate"]
+    )
     def test_gradient_flow_all_layers(self, batchnorm_type, device, dtype, generator):
         """Test that gradients flow through all layers"""
         model = SPDnet(

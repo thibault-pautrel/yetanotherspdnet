@@ -5,7 +5,10 @@ from torch import nn
 
 from yetanotherspdnet.nn.base import BiMap, LogEig, ReEig, Vec, Vech
 from yetanotherspdnet.nn.batchnorm import (
+    BatchNormSPDBase,
+    BatchNormSPDDomain,
     BatchNormSPDMean,
+    BatchNormSPDMeanMultivariateVariance,
     BatchNormSPDMeanScalarVariance,
 )
 
@@ -35,6 +38,11 @@ class SPDnet(nn.Module):
         batchnorm_parametrization: str = "softplus",
         batchnorm_parametrization_mode: str = "static",
         batchnorm_n_steps_ref_update: int = 100,
+        batchnorm_tensor_format: str = "diagonal",
+        batchnorm_tensor_full_mode: str = "ledoit_wolf",
+        batchnorm_tensor_adaptive_momentum: float = 0.1,
+        batchnorm_n_domains: int | None = None,
+        batchnorm_bias_mode: str = "shared",
         vec_type: str = "vec",
         use_logeig: bool = True,
         device: torch.device = torch.device("cpu"),
@@ -85,7 +93,7 @@ class SPDnet(nn.Module):
         batchnorm_type : str, optional
             The type of batch normalization layer to use.
             Default is "mean_only".
-            Choices are: "mean_only" and "mean_var_scalar"
+            Choices are: "mean_only", "mean_var_scalar" and "mean_var_multivariate"
 
         batchnorm_mean_type : str, optional
             Choice of SPD mean in BatchNormSPDMean. Default is "affine_invariant".
@@ -140,6 +148,30 @@ class SPDnet(nn.Module):
             number of steps in between each reference point update.
             Default is 100
 
+        batchnorm_tensor_format : str, optional
+            If batchnorm_type is "mean_var_multivariate", format of the covariance tensor.
+            Default is "diagonal".
+            Choices are: "diagonal" and "full"
+
+        batchnorm_tensor_full_mode : str, optional
+            If batchnorm_tensor_format is "full", estimation of the covariance tensor.
+            Default is "ledoit_wolf".
+            Choices are: "ledoit_wolf", "adaptive", "adaptive_running" and "sqrt"
+
+        batchnorm_tensor_adaptive_momentum : float, optional
+            Batch weight of the "adaptive", "adaptive_running" and "sqrt" modes.
+            Default is 0.1
+
+        batchnorm_n_domains : int | None, optional
+            If not None, each batchnorm layer is a BatchNormSPDDomain with this number of domains,
+            and forward needs the domain of each sample.
+            Default is None
+
+        batchnorm_bias_mode : str, optional
+            If batchnorm_n_domains is not None, bias parameters shared by all domains or not.
+            Default is "shared".
+            Choices are: "shared" and "domain"
+
         vec_type : str, optional
             Whether to use Vec or Vech module.
             Default is "vec".
@@ -176,8 +208,9 @@ class SPDnet(nn.Module):
         assert self.batchnorm_type in [
             "mean_only",
             "mean_var_scalar",
+            "mean_var_multivariate",
         ], (
-            f"expected formula in ['mean_only', 'mean_var_scalar'], got {self.batchnorm_type}"
+            f"expected formula in ['mean_only', 'mean_var_scalar', 'mean_var_multivariate'], got {self.batchnorm_type}"
         )
         self.batchnorm_mean_type = batchnorm_mean_type
         self.batchnorm_mean_options = batchnorm_mean_options
@@ -190,6 +223,11 @@ class SPDnet(nn.Module):
         self.batchnorm_parametrization = batchnorm_parametrization
         self.batchnorm_parametrization_mode = batchnorm_parametrization_mode
         self.batchnorm_n_steps_ref_update = batchnorm_n_steps_ref_update
+        self.batchnorm_tensor_format = batchnorm_tensor_format
+        self.batchnorm_tensor_full_mode = batchnorm_tensor_full_mode
+        self.batchnorm_tensor_adaptive_momentum = batchnorm_tensor_adaptive_momentum
+        self.batchnorm_n_domains = batchnorm_n_domains
+        self.batchnorm_bias_mode = batchnorm_bias_mode
 
         self.vec_type = vec_type
         assert self.vec_type in [
@@ -262,6 +300,22 @@ class SPDnet(nn.Module):
                         dtype=self.dtype,
                     )
                 )
+            elif self.batchnorm_type == "mean_var_multivariate":
+                spdnet_layers.append(
+                    BatchNormSPDMeanMultivariateVariance(
+                        n_features=self.hidden_layers_size[0],
+                        mean_type=self.batchnorm_mean_type,
+                        mean_options=self.batchnorm_mean_options,
+                        momentum=self.batchnorm_momentum,
+                        norm_and_bias_mode=self.batchnorm_norm_and_bias_mode,
+                        parametrization=self.batchnorm_parametrization,
+                        tensor_format=self.batchnorm_tensor_format,
+                        tensor_full_mode=self.batchnorm_tensor_full_mode,
+                        tensor_adaptive_momentum=self.batchnorm_tensor_adaptive_momentum,
+                        device=self.device,
+                        dtype=self.dtype,
+                    )
+                )
         for i in range(1, len(hidden_layers_size)):
             spdnet_layers.append(
                 BiMap(
@@ -321,6 +375,33 @@ class SPDnet(nn.Module):
                             dtype=self.dtype,
                         )
                     )
+                elif self.batchnorm_type == "mean_var_multivariate":
+                    spdnet_layers.append(
+                        BatchNormSPDMeanMultivariateVariance(
+                            n_features=self.hidden_layers_size[i],
+                            mean_type=self.batchnorm_mean_type,
+                            mean_options=self.batchnorm_mean_options,
+                            momentum=self.batchnorm_momentum,
+                            norm_and_bias_mode=self.batchnorm_norm_and_bias_mode,
+                            parametrization=self.batchnorm_parametrization,
+                            tensor_format=self.batchnorm_tensor_format,
+                            tensor_full_mode=self.batchnorm_tensor_full_mode,
+                            tensor_adaptive_momentum=self.batchnorm_tensor_adaptive_momentum,
+                            device=self.device,
+                            dtype=self.dtype,
+                        )
+                    )
+
+        # Domain-specific batchnorm layers
+        if self.batchnorm_n_domains is not None:
+            spdnet_layers = [
+                BatchNormSPDDomain(
+                    layer, self.batchnorm_n_domains, bias_mode=self.batchnorm_bias_mode
+                )
+                if isinstance(layer, BatchNormSPDBase)
+                else layer
+                for layer in spdnet_layers
+            ]
 
         # Conditionally add LogEig layer
         if self.use_logeig:
@@ -349,7 +430,9 @@ class SPDnet(nn.Module):
         if self.softmax:
             self.softmax_layer = nn.Softmax(dim=-1)
 
-    def forward(self, X: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, X: torch.Tensor, domains: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Forward pass of SPDnet
 
         Parameters
@@ -357,13 +440,17 @@ class SPDnet(nn.Module):
         X : torch.Tensor
             Input tensor of shape (..., input_dim, input_dim)
 
+        domains : torch.Tensor | None, optional
+            Domain of each sample, of shape (n_samples,).
+            Needed if batchnorm_n_domains is not None. Default is None
+
         Returns
         -------
         torch.Tensor
             Output tensor of shape (..., output_dim)
         """
         # Run through SPDNet layers
-        X = self.spdnet_layers(X)
+        X = self._run_spdnet_layers(X, domains)
         # Run through final layer(s)
         X = self.vectorization(X)
         X = self.linear(X)
@@ -422,6 +509,11 @@ class SPDnet(nn.Module):
             f"  batchnorm_parametrization={self.batchnorm_parametrization},\n"
             f"  batchnorm_parametrization_mode={self.batchnorm_parametrization_mode},\n"
             f"  batchnorm_n_steps_ref_update={self.batchnorm_n_steps_ref_update},\n"
+            f"  batchnorm_tensor_format={self.batchnorm_tensor_format},\n"
+            f"  batchnorm_tensor_full_mode={self.batchnorm_tensor_full_mode},\n"
+            f"  batchnorm_tensor_adaptive_momentum={self.batchnorm_tensor_adaptive_momentum},\n"
+            f"  batchnorm_n_domains={self.batchnorm_n_domains},\n"
+            f"  batchnorm_bias_mode={self.batchnorm_bias_mode},\n"
             f"  vec_type='{self.vec_type}',\n"
             f"  use_logeig={self.use_logeig},\n"
             f"  device={self.device},\n"
@@ -462,7 +554,32 @@ class SPDnet(nn.Module):
 
         return string
 
-    def get_last_tensor(self, X: torch.Tensor) -> torch.Tensor:
+    def _run_spdnet_layers(
+        self, X: torch.Tensor, domains: torch.Tensor | None
+    ) -> torch.Tensor:
+        """Runs through SPDNet layers, passing domains to the domain-specific
+        batchnorm layers
+
+        Parameters
+        ----------
+        X : torch.Tensor
+            Input tensor of shape (..., input_dim, input_dim)
+
+        domains : torch.Tensor | None
+            Domain of each sample, of shape (n_samples,)
+
+        Returns
+        -------
+        torch.Tensor
+            Last tensor of SPDnet
+        """
+        for layer in self.spdnet_layers:
+            X = layer(X, domains) if isinstance(layer, BatchNormSPDDomain) else layer(X)
+        return X
+
+    def get_last_tensor(
+        self, X: torch.Tensor, domains: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Returns the last tensor of SPDNet rather than the output of the
         final layer
 
@@ -471,12 +588,16 @@ class SPDnet(nn.Module):
         X : torch.Tensor
             Input tensor of shape (..., input_dim, input_dim)
 
+        domains : torch.Tensor | None, optional
+            Domain of each sample, of shape (n_samples,).
+            Needed if batchnorm_n_domains is not None. Default is None
+
         Returns
         -------
         torch.Tensor
             Last tensor of SPDnet
         """
-        X = self.spdnet_layers(X)
+        X = self._run_spdnet_layers(X, domains)
         return X
 
     def create_model_name_hash(self) -> str:
