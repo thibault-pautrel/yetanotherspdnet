@@ -1,3 +1,4 @@
+import copy
 import math
 from functools import partial
 
@@ -1852,3 +1853,109 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         raise NotImplementedError(
             "Not implemented yet. You should not have been able to reach this though."
         )
+
+
+class BatchNormSPDDomain(nn.Module):
+    _BIAS_MODES = ("shared", "domain")
+
+    def __init__(
+        self,
+        batchnorm: BatchNormSPDBase,
+        n_domains: int,
+        bias_mode: str = "shared",
+    ) -> None:
+        """
+        Domain-specific batch normalization for SPDnet.
+        Each domain has its own copy of a BatchNormSPD layer, hence its own running statistics.
+        Each batch is split by domain, and each part is normalized by the layer of its domain.
+
+        Parameters
+        ----------
+        batchnorm : BatchNormSPDBase
+            Batch normalization layer copied for each domain,
+            e.g., BatchNormSPDMeanMultivariateVariance(n_features)
+
+        n_domains : int
+            Number of domains. Domains are labelled 0, ..., n_domains - 1
+
+        bias_mode : str, optional
+            "shared": all domains use the bias parameters of domain 0.
+            "domain": each domain has its own bias parameters.
+            Default is "shared"
+        """
+        super().__init__()
+        assert bias_mode in self._BIAS_MODES, (
+            f"bias_mode must be in {self._BIAS_MODES}, got {bias_mode}"
+        )
+        self.n_domains = n_domains
+        self.bias_mode = bias_mode
+
+        self.batchnorms = nn.ModuleList(
+            [copy.deepcopy(batchnorm) for _ in range(n_domains)]
+        )
+        # the reference point of a dynamic parametrization would be updated
+        # separately by each domain
+        assert not self.batchnorms[0].is_dynamic, (
+            "BatchNormSPDDomain only supports the static parametrization mode"
+        )
+        if self.bias_mode == "shared":
+            # bias parameters are parametrized (see _init_bias_parameters):
+            # sharing the parametrization shares the parameter
+            for batchnorm in self.batchnorms[1:]:
+                for name in batchnorm.parametrizations:
+                    batchnorm.parametrizations[name] = self.batchnorms[
+                        0
+                    ].parametrizations[name]
+
+    def forward(self, data: torch.Tensor, domains: torch.Tensor) -> torch.Tensor:
+        """
+        Forward pass of the BatchNormSPDDomain layer.
+        In training, each domain present in the batch needs at least 2 samples.
+        In inference, each domain must have been seen in training
+
+        Parameters
+        ----------
+        data : torch.Tensor of shape (n_samples, n_features, n_features)
+            Batch of SPD matrices
+
+        domains : torch.Tensor of shape (n_samples,)
+            Domain of each SPD matrix (integers in 0, ..., n_domains - 1)
+
+        Returns
+        -------
+        data_transformed : torch.Tensor of shape (n_samples, n_features, n_features)
+            Batch of transformed (normalized then biased) SPD matrices
+        """
+        data_transformed = torch.empty_like(data)
+        for domain in torch.unique(domains).tolist():
+            mask = domains == domain
+            data_transformed[mask] = self.batchnorms[domain](data[mask])
+        return data_transformed
+
+    def __repr__(self) -> str:
+        """
+        Representation of the layer
+
+        Returns
+        -------
+        str
+            Representation of the layer
+        """
+        return (
+            f"BatchNormSPDDomain(\n"
+            f"  n_domains={self.n_domains},\n"
+            f"  bias_mode={self.bias_mode},\n"
+            f"  batchnorm={self.batchnorms[0]},\n"
+            f")"
+        )
+
+    def __str__(self) -> str:
+        """
+        String representation of the layer
+
+        Returns
+        -------
+        str
+            String representation of the layer
+        """
+        return self.__repr__()
