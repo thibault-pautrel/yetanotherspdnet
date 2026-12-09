@@ -167,6 +167,35 @@ def fig_batch_size(res, out):
     fig.savefig(os.path.join(out, "fig-sqrt-K.pdf"))
 
 
+def fig_batch_size_means(res, out):
+    """e against K at batch 2000 with batch-dependent means, d = 21: rows phases, columns geometries"""
+    fig, axs = plt.subplots(2, 3, figsize=(6.2, 3.4), sharey=True)
+    Ks = KS[6]
+    for i, phase in enumerate(PHASES):
+        for j, g in enumerate(GEOMETRIES):
+            ax = axs[i, j]
+            for m in SHOWN[phase]:
+                ax.plot(
+                    Ks,
+                    [
+                        at(res[(g, 6, K, 100, 0.05, ALPHA, BETA)], f"{phase}|{m}")
+                        for K in Ks
+                    ],
+                    **STYLE[m],
+                )
+            ax.axvline(22, color="k", lw=0.5, ls=":")
+            log_axes(ax, Ks)
+            if i == 0:
+                ax.set_title(g)
+            if i == 1:
+                ax.set_xlabel("$K$")
+            if j == 0:
+                ax.set_ylabel(f"{PHASES[phase]}\n$e$")
+    legend(fig)
+    fig.tight_layout(rect=(0, 0.07, 1, 1))
+    fig.savefig(os.path.join(out, "fig-sqrt-K-means.pdf"))
+
+
 def fig_batches(res, out):
     """training error of ADA_0 and ADA (SQRT) against the batch index: rows d, columns geometries, one color per K"""
     fig, axs = plt.subplots(2, 3, figsize=(6.2, 3.9), sharex=True, sharey="row")
@@ -296,6 +325,7 @@ if __name__ == "__main__":
     res = load()
     print(f"largest relative gap of LE and SKL to AI: {geometry_gap(res):.1%}")
     fig_batch_size(res, args.out)
+    fig_batch_size_means(res, args.out)
     fig_batches(res, args.out)
     table_scenarios(res, args.out)
     table_timing(args.out)

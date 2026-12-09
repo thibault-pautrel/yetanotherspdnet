@@ -21,17 +21,14 @@ ALPHA, BETA = 0.1, 0.01  # defaults of the layer
 
 
 def grid_main():
-    """(geometry, p, K, kappa, shift, alpha, beta): batch sizes in the three rank regimes, then two scenarios
-    for d = 21, K = 16: ill-conditioned C* and batch-dependent means"""
+    """(geometry, p, K, kappa, shift, alpha, beta): batch sizes in the three rank regimes, the same for d = 21
+    with batch-dependent means, then ill-conditioned C* for d = 21, K = 16"""
     Ks = {6: (4, 8, 16, 22, 32, 64), 16: (32, 137, 256)}
     configs = [
         (g, p, K, 100, 0.0) for g in ("AI", "LE", "SKL") for p in Ks for K in Ks[p]
     ]
-    configs += [
-        (g, 6, 16, kappa, shift)
-        for g in ("AI", "LE", "SKL")
-        for kappa, shift in ((10_000, 0.0), (100, 0.05))
-    ]
+    configs += [(g, 6, K, 100, 0.05) for g in ("AI", "LE", "SKL") for K in Ks[6]]
+    configs += [(g, 6, 16, 10_000, 0.0) for g in ("AI", "LE", "SKL")]
     return [c + (ALPHA, BETA) for c in configs]
 
 
