@@ -1560,7 +1560,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             parameters_batch[0],
             self.momentum,
         )
-        self.running_covTensor = self.transport_tensor_fun(
+        self.running_covTensor = (1 - self.momentum) * self.transport_tensor_fun(
             self.running_covTensor, self.running_mean, new_running_mean
         ) + self.momentum * self.transport_tensor_fun(
             parameters_batch[1], parameters[0], new_running_mean
