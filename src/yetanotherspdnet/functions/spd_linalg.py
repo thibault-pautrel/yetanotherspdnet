@@ -367,7 +367,6 @@ class SymMatrixToCoordinates(Function):
         grad_input : torch.Tensor of shape (..., n_features, n_features)
             Gradient with respect to data
         """
-        print(sym_coordinates_to_matrix(grad_output, ctx.n_features))
         return sym_coordinates_to_matrix(grad_output, ctx.n_features)
 
 
@@ -1739,8 +1738,6 @@ class Whitening(Function):
         grad_input_matrix = solve_sylvester_SPD(
             torch.sqrt(eigvals_matrix), eigvecs_matrix, syl_right
         )
-        print(grad_input_data)
-        print(grad_input_matrix)
         return grad_input_data, grad_input_matrix
 
 
