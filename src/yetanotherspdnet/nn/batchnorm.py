@@ -1635,8 +1635,12 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             )
             self.tensor_parametrization = ElementwiseSoftPlusParametrization()
         elif self.tensor_format == "full":
+            # Tensorbias = I / sqrt(dim): the normalized Fisher vectors have total
+            # variance 1 (as with BatchNormSPDMeanScalarVariance) instead of dim,
+            # which makes the outputs too spread for large dim (LogEig fails)
             self.Tensorbias = torch.nn.Parameter(
                 torch.eye(self.dim, dtype=self.dtype, device=self.device)
+                / math.sqrt(self.dim)
             )
             self.tensor_parametrization = SPDParametrization(
                 self.dim, mapping="softplus"

@@ -136,7 +136,10 @@ class TestBatchNormSPDMeanMultivariateVariance:
             )
         elif tensor_format == "full":
             assert is_spd(layer.Tensorbias)
-            assert_close(layer.Tensorbias, torch.eye(dim, device=device, dtype=dtype))
+            assert_close(
+                layer.Tensorbias,
+                torch.eye(dim, device=device, dtype=dtype) / dim**0.5,
+            )
 
         # check that we have two and only two parameters
         assert len(list(layer.parameters())) == 2
@@ -373,9 +376,9 @@ class TestBatchNormSPDMeanMultivariateVariance:
 
         # test mean
         assert_close(G_output, layer.Covbias)
-        # test tensor
+        # test tensor (Tensorbias is a factor of the output covariance)
         TensorCov = SampleCovariance.apply(data_fisher_output)
-        assert_close(TensorCov, layer.Tensorbias)
+        assert_close(TensorCov, layer.Tensorbias @ layer.Tensorbias.T)
 
     @pytest.mark.parametrize("n_matrices", [30])
     @pytest.mark.parametrize("n_features, cond", [(10, 1000)])
