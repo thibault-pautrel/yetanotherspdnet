@@ -1894,22 +1894,21 @@ class BatchNormSPDDomain(nn.Module):
         self.n_domains = n_domains
         self.bias_mode = bias_mode
 
-        self.batchnorms = nn.ModuleList(
-            [copy.deepcopy(batchnorm) for _ in range(n_domains)]
-        )
         # the reference point of a dynamic parametrization would be updated
         # separately by each domain
-        assert not self.batchnorms[0].is_dynamic, (
+        assert not batchnorm.is_dynamic, (
             "BatchNormSPDDomain only supports the static parametrization mode"
+        )
+        self.batchnorms = nn.ModuleList(
+            [copy.deepcopy(batchnorm) for _ in range(n_domains)]
         )
         if self.bias_mode == "shared":
             # bias parameters are parametrized (see _init_bias_parameters):
             # sharing the parametrization shares the parameter
-            for batchnorm in self.batchnorms[1:]:
-                for name in batchnorm.parametrizations:
-                    batchnorm.parametrizations[name] = self.batchnorms[
-                        0
-                    ].parametrizations[name]
+            parametrizations = getattr(self.batchnorms[0], "parametrizations", {})
+            for batchnorm_domain in self.batchnorms[1:]:
+                for name in parametrizations:
+                    batchnorm_domain.parametrizations[name] = parametrizations[name]
 
     def forward(self, data: torch.Tensor, domains: torch.Tensor) -> torch.Tensor:
         """
@@ -1930,6 +1929,12 @@ class BatchNormSPDDomain(nn.Module):
         data_transformed : torch.Tensor of shape (n_samples, n_features, n_features)
             Batch of transformed (normalized then biased) SPD matrices
         """
+        assert domains is not None and domains.shape == data.shape[:1], (
+            "domains must give the domain of each SPD matrix"
+        )
+        assert 0 <= domains.min() and domains.max() < self.n_domains, (
+            f"domains must be in 0, ..., {self.n_domains - 1}"
+        )
         data_transformed = torch.empty_like(data)
         for domain in torch.unique(domains).tolist():
             mask = domains == domain

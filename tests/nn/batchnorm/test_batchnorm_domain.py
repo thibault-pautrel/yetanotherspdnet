@@ -139,6 +139,26 @@ class TestBatchNormSPDDomain:
         for bn in layer.batchnorms[1:]:
             assert_close(bn.Covbias, Covbias)
 
+    def test_invalid_domains(self, generator, dtype):
+        """
+        Test that domains outside 0, ..., n_domains - 1 or of the wrong shape are refused
+        """
+        layer = make_layer(batchnorm.BatchNormSPDMean, {}, "shared")
+        data, domains = random_batch(generator, dtype)
+        for wrong in (domains - 1, domains + 1, domains[:-1], None):
+            with pytest.raises(AssertionError):
+                layer(data, wrong)
+
+    def test_shared_mean_norm_only(self, generator, dtype):
+        """
+        Test the shared bias mode with a layer without bias (mean_norm_only)
+        """
+        layer = batchnorm.BatchNormSPDDomain(
+            batchnorm.BatchNormSPDMean(3, mean_norm_only=True), 3, bias_mode="shared"
+        )
+        data, domains = random_batch(generator, dtype)
+        assert is_spd(layer(data, domains))
+
     def test_repr_and_str(self):
         """
         Test string representations
