@@ -1,0 +1,206 @@
+"""
+One SPDnet for all subjects of BNCI2014_001 (from export_bnci.py), one domain per subject.
+The model is yetanotherspdnet.model.SPDnet with one batch norm after the first layer:
+- "pool_<bn>": one batch norm for all subjects, batches mixing subjects;
+- "dom_<bn>_<bias>": BatchNormSPDDomain, one batch norm per subject (running statistics per subject),
+  bias shared by all subjects ("shared") or one per subject ("domain"), batches of a single subject;
+with <bn> in "meanonly" (centring only, GAH mean, as in riemannian-fl-eeg), "scalar" (mean and scalar variance,
+AI mean), "ADA" (full, "adaptive_running") and "SQRT" (full, "sqrt").
+Per subject: the stratified split 60/20/20 of train_bnci.py (same seeds, hence the same test trials).
+One geometric scale fitted on all training trials, ReEig floor at the 15th percentile of the training spectrum
+after the initial BiMap. Adam, learning rate halved on plateau, model of best validation accuracy.
+Results in results/bnci_domain/<arm>_seed<seed>.json, with the test accuracy of each subject
+(or the error, if training fails).
+
+Usage: python train_bnci_domain.py --data bnci2014_001.npz [--seeds 5] [--epochs 60] [--jobs 2]
+"""
+
+import argparse
+import json
+import os
+from multiprocessing import Pool
+
+import numpy as np
+import torch
+from sklearn.model_selection import train_test_split
+from torch import nn
+
+from yetanotherspdnet.model import SPDnet
+
+
+RESULTS = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "results", "bnci_domain"
+)
+FULL = {
+    "batchnorm_type": "mean_var_multivariate",
+    "batchnorm_mean_type": "affine_invariant",
+    "batchnorm_norm_and_bias_mode": "parallel_transport",
+    "batchnorm_tensor_format": "full",
+}
+BN = {
+    # BN of riemannian-fl-eeg: centring only, GAH mean, momentum 0.1
+    "meanonly": {
+        "batchnorm_type": "mean_only",
+        "batchnorm_mean_type": "geometric_arithmetic_harmonic",
+        "batchnorm_momentum": 0.1,
+        "batchnorm_norm_and_bias_mode": "whitening",
+    },
+    "scalar": {
+        "batchnorm_type": "mean_var_scalar",
+        "batchnorm_mean_type": "affine_invariant",
+    },
+    "ADA": FULL | {"batchnorm_tensor_full_mode": "adaptive_running"},
+    "SQRT": FULL | {"batchnorm_tensor_full_mode": "sqrt"},
+}
+ARMS = tuple(f"pool_{bn}" for bn in BN) + tuple(
+    f"dom_{bn}_{bias}" for bn in BN for bias in ("shared", "domain")
+)
+HIDDEN, BATCH, LR = 16, 32, 1e-2
+
+
+def split(labels, subjects, seed):
+    """per subject, the split of train_bnci.py"""
+    parts = {"train": [], "val": [], "test": []}
+    for s in np.unique(subjects):
+        idx = np.flatnonzero(subjects == s)
+        train, rest = train_test_split(
+            idx, test_size=0.4, stratify=labels[idx], random_state=seed
+        )
+        val, test = train_test_split(
+            rest, test_size=0.5, stratify=labels[rest], random_state=seed
+        )
+        for name, part in zip(parts, (train, val, test)):
+            parts[name].append(part)
+    return {name: np.concatenate(part) for name, part in parts.items()}
+
+
+def batches(train, domains, single_domain):
+    """batches of at most BATCH training trials, of a single domain or mixing domains"""
+    groups = (
+        [train[domains[train] == d] for d in np.unique(domains)]
+        if single_domain
+        else [train]
+    )
+    out = []
+    for group in groups:
+        group = group[torch.randperm(len(group)).numpy()]
+        out += [
+            group[i : i + BATCH]
+            for i in range(0, len(group), BATCH)
+            if len(group[i : i + BATCH]) >= 2
+        ]
+    return [out[i] for i in torch.randperm(len(out)).tolist()]
+
+
+def run(job):
+    data, arm, seed, epochs = job
+    path = os.path.join(RESULTS, f"{arm}_seed{seed}.json")
+    if os.path.exists(path):
+        return path
+    try:
+        out = train(data, arm, seed, epochs)
+    except Exception as error:  # noqa: BLE001
+        out = {"arm": arm, "seed": seed, "error": repr(error)}
+    with open(path, "w") as f:
+        json.dump(out, f)
+    return path
+
+
+def train(data, arm, seed, epochs):
+    torch.set_num_threads(1)
+    torch.manual_seed(seed)
+    covs, labels, subjects = data
+    parts = split(labels, subjects, seed)
+    scale = np.exp(-np.mean(np.log(np.linalg.eigvalsh(covs[parts["train"]]))))
+    X = torch.from_numpy(covs * scale)
+    y = torch.from_numpy(labels).long()
+    domain_ids = np.searchsorted(np.unique(subjects), subjects)
+    domains = torch.from_numpy(domain_ids)
+
+    kind, bn = arm.split("_")[:2]
+    options = (
+        {
+            "batchnorm_n_domains": len(np.unique(subjects)),
+            "batchnorm_bias_mode": arm.split("_")[2],
+        }
+        if kind == "dom"
+        else {}
+    )
+    model = SPDnet(
+        X.shape[-1],
+        [HIDDEN],
+        int(labels.max()) + 1,
+        batchnorm=True,
+        vec_type="vech",
+        **BN[bn],
+        **options,
+    )
+    bimap, reeig = model.spdnet_layers[0], model.spdnet_layers[1]
+    with torch.no_grad():
+        reeig.eps = torch.quantile(
+            torch.linalg.eigvalsh(bimap(X[parts["train"]])).flatten(), 0.15
+        ).item()
+    optimizer = torch.optim.Adam(model.parameters(), lr=LR)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="max", factor=0.5, patience=10
+    )
+    loss_fun = nn.CrossEntropyLoss()
+
+    def correct(idx):
+        model.eval()
+        with torch.no_grad():
+            return (model(X[idx], domains[idx]).argmax(1) == y[idx]).numpy()
+
+    best, curve = (-1.0, None, 0), []
+    for epoch in range(epochs):
+        model.train()
+        for batch in batches(parts["train"], domain_ids, single_domain=kind == "dom"):
+            optimizer.zero_grad()
+            loss_fun(model(X[batch], domains[batch]), y[batch]).backward()
+            optimizer.step()
+        acc_val = correct(parts["val"]).mean()
+        scheduler.step(acc_val)
+        curve.append(float(acc_val))
+        if acc_val > best[0]:
+            best = (
+                float(acc_val),
+                {k: v.clone() for k, v in model.state_dict().items()},
+                epoch,
+            )
+    model.load_state_dict(best[1])
+    test = parts["test"]
+    hits = correct(test)
+    per_subject = {
+        int(s): float(hits[subjects[test] == s].mean()) for s in np.unique(subjects)
+    }
+    out = {
+        "arm": arm,
+        "seed": seed,
+        "val": best[0],
+        "test": float(hits.mean()),
+        "test_subject": per_subject,
+        "epoch": best[2],
+        "curve": curve,
+    }
+    return out
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", default="bnci2014_001.npz")
+    parser.add_argument("--seeds", type=int, default=5)
+    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--epochs", type=int, default=60)
+    parser.add_argument("--arms", nargs="*", default=ARMS)
+    args = parser.parse_args()
+    os.makedirs(RESULTS, exist_ok=True)
+    npz = np.load(args.data)
+    data = (npz["covariances"], npz["labels"], npz["subjects"])
+    jobs = [
+        (data, arm, seed, args.epochs)
+        for seed in range(args.seeds)
+        for arm in args.arms
+    ]
+    with Pool(args.jobs) as pool:
+        for path in pool.imap_unordered(run, jobs):
+            print(path, flush=True)
