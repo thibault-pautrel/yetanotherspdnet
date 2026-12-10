@@ -6,7 +6,8 @@ The model is yetanotherspdnet.model.SPDnet with one batch norm after the first l
   bias shared by all subjects ("shared") or one per subject ("domain"), batches of a single subject;
 with <bn> in "meanonly" (centring only, GAH mean, as in riemannian-fl-eeg), "scalar" (mean and scalar variance,
 AI mean), and the full modes "LW" ("ledoit_wolf"), "ADA0" ("adaptive"), "ADA" ("adaptive_running"), "SQRT" ("sqrt")
-and "SQRTS" ("sqrt" with the shrinkage theta toward the scalar normalization).
+and "SQRTS" ("sqrt" with the shrinkage theta toward the scalar normalization). Control "FIXB": "sqrt" with
+theta = 1 (scalar normalization) and the full bias frozen at its initial value.
 Per subject: the stratified split 60/20/20 of train_bnci.py (same seeds, hence the same test trials).
 One geometric scale fitted on all training trials, ReEig floor at the 15th percentile of the training spectrum
 after the initial BiMap. Adam, learning rate halved after 10 epochs without a better validation accuracy, training
@@ -56,6 +57,8 @@ BN = {
     "ADA": FULL | {"batchnorm_tensor_full_mode": "adaptive_running"},
     "SQRT": FULL | {"batchnorm_tensor_full_mode": "sqrt"},
     "SQRTS": FULL | {"batchnorm_tensor_full_mode": "sqrt"},
+    "FIXB": FULL
+    | {"batchnorm_tensor_full_mode": "sqrt", "batchnorm_tensor_shrinkage": 1.0},
 }
 ARMS = tuple(f"pool_{bn}" for bn in BN) + tuple(
     f"dom_{bn}_{bias}" for bn in BN for bias in ("shared", "domain")
@@ -151,12 +154,18 @@ def train(data, arm, seed, hp):
         **BN[bn],
         **options,
     )
+    if bn == "FIXB":
+        for name, p in model.named_parameters():
+            if "Tensorbias" in name:
+                p.requires_grad_(False)
     bimap, reeig = model.spdnet_layers[0], model.spdnet_layers[1]
     with torch.no_grad():
         reeig.eps = torch.quantile(
             torch.linalg.eigvalsh(bimap(X[parts["train"]])).flatten(), 0.15
         ).item()
-    optimizer = torch.optim.Adam(model.parameters(), lr=hp["lr"])
+    optimizer = torch.optim.Adam(
+        [p for p in model.parameters() if p.requires_grad], lr=hp["lr"]
+    )
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="max", factor=0.5, patience=10
     )

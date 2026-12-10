@@ -29,7 +29,7 @@ RESULTS = os.path.join(
 )
 TUNING_SEEDS = (100, 101)
 FINAL_SEEDS = tuple(range(10))
-BNS = ("meanonly", "scalar", "LW", "ADA", "SQRT", "SQRTS")
+BNS = ("meanonly", "scalar", "LW", "ADA", "SQRT", "SQRTS", "FIXB")
 # grid, and bounds of the extensions, of each hyperparameter
 GRIDS = {
     "lr": ((3e-3, 1e-2, 3e-2), (1e-4, 0.3)),
