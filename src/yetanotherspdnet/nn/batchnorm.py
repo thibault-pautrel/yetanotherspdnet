@@ -1330,6 +1330,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         tensor_format: str = "diagonal",
         tensor_full_mode: str = "ledoit_wolf",
         tensor_adaptive_momentum: float = 0.1,
+        tensor_shrinkage: float = 0.0,
         device: torch.device = torch.device("cpu"),
         dtype: torch.dtype = torch.float64,
     ) -> None:
@@ -1428,6 +1429,12 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             Weight of the batch covariance tensor in "adaptive", "adaptive_running" and "sqrt".
             Default is 0.1
 
+        tensor_shrinkage : float, optional
+            "sqrt" mode only: weight theta of the scalar normalization. The whitening matrix W
+            of the covariance tensor C becomes (1 - theta) * W + theta * (tr(C) / dim)^(-1/2) * I,
+            from W (theta = 0) to the scalar normalization (theta = 1), without eigenvalue decomposition.
+            Default is 0.0
+
         device: torch.device, optional
             Device on which to store the parameters.
             Default is torch.device("cpu")
@@ -1449,6 +1456,10 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         self.tensor_full_mode = tensor_full_mode
         self.tensor_adaptive_momentum = tensor_adaptive_momentum
         self.is_sqrt = tensor_format == "full" and tensor_full_mode == "sqrt"
+        assert tensor_shrinkage == 0.0 or self.is_sqrt, (
+            "tensor_shrinkage is only available in sqrt mode"
+        )
+        self.tensor_shrinkage = tensor_shrinkage
 
         super().__init__(
             n_features=n_features,
@@ -1522,6 +1533,11 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
                     "running_rotation",
                     torch.eye(self.n_features, dtype=self.dtype, device=self.device),
                 )
+                # running tr(C) / dim, for tensor_shrinkage
+                self.register_buffer(
+                    "running_var",
+                    torch.tensor(1.0, dtype=self.dtype, device=self.device),
+                )
             # set running tensor
             if not self.is_sqrt:
                 self.register_buffer(
@@ -1553,6 +1569,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         self.running_mean = mean.clone()
         if self.is_sqrt:
             self.running_whiteTensor = eye / torch.sqrt(m0)
+            self.running_var = m0
         else:
             self.running_covTensor = m0 * eye
         if self.tensor_full_mode == "adaptive":
@@ -1613,14 +1630,20 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         """
         Auxiliary function for computing the whitening matrix of the adaptive covariance
         tensor of Fisher vectors, with the running covariance tensor as memory.
-        It is returned as (P, M), see _tensor_norm_white
+        It is returned as (P, M, var), with var = tr(C) / dim, see _tensor_norm_white
         """
         P = self._transport_rotation(self.running_mean, mean) @ self.running_rotation
         data_fisher_vec_ref = sym_kron_coordinates_action(data_fisher_vec, P.T)
         M = _rank_k_whitening_update(
             self.running_whiteTensor, data_fisher_vec_ref, self.tensor_adaptive_momentum
         )
-        return P, M
+        # the trace is linear and invariant under the (orthogonal) transport
+        var = (
+            1 - self.tensor_adaptive_momentum
+        ) * self.running_var + self.tensor_adaptive_momentum * SampleVariance.apply(
+            data_fisher_vec
+        ).mean()
+        return P, M, var
 
     def _init_bias_parameters(self) -> None:
         """
@@ -1702,15 +1725,23 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         return self._inv_sqrtm_cache[2]
 
     def _tensor_norm_white(
-        self, data: torch.Tensor, WhiteTensor: tuple[torch.Tensor, torch.Tensor]
+        self,
+        data: torch.Tensor,
+        WhiteTensor: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         """
-        Normalize Fisher vectors with the whitening matrix T_P M T_P^T, with WhiteTensor = (P, M)
-        and T_P the action vech(Z) -> vech(P Z P^T) of the orthogonal matrix P
+        Normalize Fisher vectors with the whitening matrix T_P M T_P^T, with WhiteTensor = (P, M, var)
+        and T_P the action vech(Z) -> vech(P Z P^T) of the orthogonal matrix P,
+        shrunk toward var^(-1/2) * I with weight tensor_shrinkage
         """
-        P, M = WhiteTensor
+        P, M, var = WhiteTensor
         data_ref = sym_kron_coordinates_action(data, P.T)
-        return sym_kron_coordinates_action(data_ref @ M.T, P)
+        data_white = sym_kron_coordinates_action(data_ref @ M.T, P)
+        if self.tensor_shrinkage == 0.0:
+            return data_white
+        return (
+            1 - self.tensor_shrinkage
+        ) * data_white + self.tensor_shrinkage * data / torch.sqrt(var)
 
     def _tensor_bias_diagonal(
         self, data: torch.Tensor, Tensorbias: torch.Tensor
@@ -1777,7 +1808,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         ----------
         parameters : tuple[torch.Tensor, torch.Tensor] of shapes (n_features, n_features) and (dim,) or (dim, dim)
             SPD mean and covariance tensor used for normalization
-            (whitening matrix as (P, M) in "sqrt" mode)
+            (whitening matrix as (P, M, var) in "sqrt" mode)
 
         parameters_batch : tuple[torch.Tensor, torch.Tensor] of shapes (n_features, n_features) and (dim,) or (dim, dim)
             SPD mean and covariance tensor of the batch of data
@@ -1805,6 +1836,9 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             self.running_whiteTensor = _rank_k_whitening_update(
                 self.running_whiteTensor, data_fisher_vec_ref, step
             )
+            self.running_var = (1 - step) * self.running_var + step * SampleVariance.apply(
+                parameters_batch[1]
+            ).mean().detach()
             R = self._transport_rotation(parameters[0], new_running_mean) @ P
             # orthogonal polar factor, against the accumulation of rounding errors
             U, _, Vh = torch.linalg.svd(R)
@@ -1825,7 +1859,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         """
         running_mean = self.running_mean
         running_covTensor = (
-            (self.running_rotation, self.running_whiteTensor)
+            (self.running_rotation, self.running_whiteTensor, self.running_var)
             if self.is_sqrt
             else self.running_covTensor
         )

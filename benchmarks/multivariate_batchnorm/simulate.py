@@ -152,7 +152,7 @@ def simulate(
                         )
                     else:
                         W = (
-                            white_matrix(*tensor_phase)
+                            white_matrix(*tensor_phase[:2])
                             if lay.is_sqrt
                             else inv_sqrtm_SPD(tensor_phase)[0]
                         )
