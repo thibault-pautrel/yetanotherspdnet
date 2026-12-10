@@ -5,10 +5,12 @@ The model is yetanotherspdnet.model.SPDnet with one batch norm after the first l
 - "dom_<bn>_<bias>": BatchNormSPDDomain, one batch norm per subject (running statistics per subject),
   bias shared by all subjects ("shared") or one per subject ("domain"), batches of a single subject;
 with <bn> in "meanonly" (centring only, GAH mean, as in riemannian-fl-eeg), "scalar" (mean and scalar variance,
-AI mean), "ADA" (full, "adaptive_running") and "SQRT" (full, "sqrt").
+AI mean), and the full modes "LW" ("ledoit_wolf"), "ADA0" ("adaptive"), "ADA" ("adaptive_running") and "SQRT" ("sqrt").
 Per subject: the stratified split 60/20/20 of train_bnci.py (same seeds, hence the same test trials).
 One geometric scale fitted on all training trials, ReEig floor at the 15th percentile of the training spectrum
-after the initial BiMap. Adam, learning rate halved on plateau, model of best validation accuracy.
+after the initial BiMap. Adam, learning rate halved after 10 epochs without a better validation accuracy, training
+stopped after `patience` such epochs, model of best validation accuracy. Hyperparameters in HP (tune_bnci_domain.py
+tunes them).
 Results in results/bnci_domain/<arm>_seed<seed>.json, with the test accuracy of each subject
 (or the error, if training fails).
 
@@ -38,24 +40,28 @@ FULL = {
     "batchnorm_tensor_format": "full",
 }
 BN = {
-    # BN of riemannian-fl-eeg: centring only, GAH mean, momentum 0.1
+    # BN of riemannian-fl-eeg: centring only, GAH mean
     "meanonly": {
         "batchnorm_type": "mean_only",
         "batchnorm_mean_type": "geometric_arithmetic_harmonic",
-        "batchnorm_momentum": 0.1,
         "batchnorm_norm_and_bias_mode": "whitening",
     },
     "scalar": {
         "batchnorm_type": "mean_var_scalar",
         "batchnorm_mean_type": "affine_invariant",
     },
+    "LW": FULL | {"batchnorm_tensor_full_mode": "ledoit_wolf"},
+    "ADA0": FULL | {"batchnorm_tensor_full_mode": "adaptive"},
     "ADA": FULL | {"batchnorm_tensor_full_mode": "adaptive_running"},
     "SQRT": FULL | {"batchnorm_tensor_full_mode": "sqrt"},
 }
 ARMS = tuple(f"pool_{bn}" for bn in BN) + tuple(
     f"dom_{bn}_{bias}" for bn in BN for bias in ("shared", "domain")
 )
-HIDDEN, BATCH, LR = 16, 32, 1e-2
+ADAPTIVE = ("ADA0", "ADA", "SQRT")  # modes with a batch weight alpha
+HIDDEN = 16
+# lr: Adam, batch: trials per batch, momentum: running statistics, alpha: batch weight of ADAPTIVE
+HP = {"lr": 1e-2, "batch": 32, "momentum": 0.1, "alpha": 0.1, "epochs": 200, "patience": 30}
 
 
 def split(labels, subjects, seed):
@@ -74,8 +80,8 @@ def split(labels, subjects, seed):
     return {name: np.concatenate(part) for name, part in parts.items()}
 
 
-def batches(train, domains, single_domain):
-    """batches of at most BATCH training trials, of a single domain or mixing domains"""
+def batches(train, domains, single_domain, size):
+    """batches of at most size training trials, of a single domain or mixing domains"""
     groups = (
         [train[domains[train] == d] for d in np.unique(domains)]
         if single_domain
@@ -85,28 +91,27 @@ def batches(train, domains, single_domain):
     for group in groups:
         group = group[torch.randperm(len(group)).numpy()]
         out += [
-            group[i : i + BATCH]
-            for i in range(0, len(group), BATCH)
-            if len(group[i : i + BATCH]) >= 2
+            group[i : i + size]
+            for i in range(0, len(group), size)
+            if len(group[i : i + size]) >= 2
         ]
     return [out[i] for i in torch.randperm(len(out)).tolist()]
 
 
 def run(job):
-    data, arm, seed, epochs = job
-    path = os.path.join(RESULTS, f"{arm}_seed{seed}.json")
+    data, arm, seed, hp, path = job
     if os.path.exists(path):
         return path
     try:
-        out = train(data, arm, seed, epochs)
+        out = train(data, arm, seed, hp)
     except Exception as error:  # noqa: BLE001
-        out = {"arm": arm, "seed": seed, "error": repr(error)}
+        out = {"arm": arm, "seed": seed, "hp": hp, "error": repr(error)}
     with open(path, "w") as f:
         json.dump(out, f)
     return path
 
 
-def train(data, arm, seed, epochs):
+def train(data, arm, seed, hp):
     torch.set_num_threads(1)
     torch.manual_seed(seed)
     covs, labels, subjects = data
@@ -118,14 +123,12 @@ def train(data, arm, seed, epochs):
     domains = torch.from_numpy(domain_ids)
 
     kind, bn = arm.split("_")[:2]
-    options = (
-        {
-            "batchnorm_n_domains": len(np.unique(subjects)),
-            "batchnorm_bias_mode": arm.split("_")[2],
-        }
-        if kind == "dom"
-        else {}
-    )
+    options = {"batchnorm_momentum": hp["momentum"]}
+    if bn in ADAPTIVE:
+        options["batchnorm_tensor_adaptive_momentum"] = hp["alpha"]
+    if kind == "dom":
+        options["batchnorm_n_domains"] = len(np.unique(subjects))
+        options["batchnorm_bias_mode"] = arm.split("_")[2]
     model = SPDnet(
         X.shape[-1],
         [HIDDEN],
@@ -140,7 +143,7 @@ def train(data, arm, seed, epochs):
         reeig.eps = torch.quantile(
             torch.linalg.eigvalsh(bimap(X[parts["train"]])).flatten(), 0.15
         ).item()
-    optimizer = torch.optim.Adam(model.parameters(), lr=LR)
+    optimizer = torch.optim.Adam(model.parameters(), lr=hp["lr"])
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="max", factor=0.5, patience=10
     )
@@ -152,9 +155,13 @@ def train(data, arm, seed, epochs):
             return (model(X[idx], domains[idx]).argmax(1) == y[idx]).numpy()
 
     best, curve = (-1.0, None, 0), []
-    for epoch in range(epochs):
+    for epoch in range(hp["epochs"]):
+        if epoch - best[2] > hp["patience"]:
+            break
         model.train()
-        for batch in batches(parts["train"], domain_ids, single_domain=kind == "dom"):
+        for batch in batches(
+            parts["train"], domain_ids, kind == "dom", hp["batch"]
+        ):
             optimizer.zero_grad()
             loss_fun(model(X[batch], domains[batch]), y[batch]).backward()
             optimizer.step()
@@ -176,6 +183,7 @@ def train(data, arm, seed, epochs):
     out = {
         "arm": arm,
         "seed": seed,
+        "hp": hp,
         "val": best[0],
         "test": float(hits.mean()),
         "test_subject": per_subject,
@@ -190,14 +198,15 @@ if __name__ == "__main__":
     parser.add_argument("--data", default="bnci2014_001.npz")
     parser.add_argument("--seeds", type=int, default=5)
     parser.add_argument("--jobs", type=int, default=2)
-    parser.add_argument("--epochs", type=int, default=60)
+    parser.add_argument("--epochs", type=int, default=HP["epochs"])
     parser.add_argument("--arms", nargs="*", default=ARMS)
     args = parser.parse_args()
     os.makedirs(RESULTS, exist_ok=True)
     npz = np.load(args.data)
     data = (npz["covariances"], npz["labels"], npz["subjects"])
+    hp = HP | {"epochs": args.epochs}
     jobs = [
-        (data, arm, seed, args.epochs)
+        (data, arm, seed, hp, os.path.join(RESULTS, f"{arm}_seed{seed}.json"))
         for seed in range(args.seeds)
         for arm in args.arms
     ]

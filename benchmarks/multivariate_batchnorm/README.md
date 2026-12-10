@@ -31,7 +31,10 @@ python plot.py
 - `train_bnci_domain.py`: one SPDnet for all subjects, one domain per subject. Batch norm shared
   by all subjects, or `BatchNormSPDDomain` (statistics per subject, bias shared or per subject).
   Same test trials as `train_bnci.py`.
-- `summarize_bnci.py`, `summarize_bnci_domain.py`: test accuracy per subject and over subjects.
+- `tune_bnci_domain.py`: one batch norm per subject, bias per subject (and shared with `--shared`): learning rate,
+  then alpha (ADA, SQRT), tuned on two seeds by validation accuracy, then 10 final seeds.
+- `summarize_bnci.py`, `summarize_bnci_domain.py`, `summarize_bnci_tuned.py`: test accuracy per subject and over
+  subjects.
 
 ```
 cd eeg
@@ -40,4 +43,6 @@ python train_bnci.py --jobs 6
 python train_bnci_domain.py --jobs 6
 python summarize_bnci.py
 python summarize_bnci_domain.py
+python tune_bnci_domain.py --jobs 2 --shared
+python summarize_bnci_tuned.py
 ```
