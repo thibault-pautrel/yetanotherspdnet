@@ -4,10 +4,11 @@ Tuning and final runs of train_bnci_domain.py, for the arms with one batch norm 
 Batch size 32 and momentum 0.1 (HP). Selection by the mean validation accuracy over the tuning seeds, on splits other
 than those of the final seeds:
 - stage 1: learning rate, alpha at its default;
-- stage 2: alpha (ADA0, ADA and SQRT only), at the best learning rate;
+- stage 2: alpha (ADA0, ADA, SQRT and SQRTS only), at the best learning rate;
+- stage 3: theta (SQRTS only), at the best learning rate and alpha;
 - final: the selected settings on the final seeds (the test trials of train_bnci.py).
-A choice on the edge of its grid adds the next value (x3) and the stage runs again.
-Results in results/bnci_tuned/<arm>_lr<lr>_b<batch>_m<momentum>_a<alpha>_seed<seed>.json.
+A choice on the edge of its grid adds the next value (x3, not for theta) and the stage runs again.
+Results in results/bnci_tuned/<arm>_lr<lr>_b<batch>_m<momentum>_a<alpha>[_t<theta>]_seed<seed>.json.
 
 Usage: python tune_bnci_domain.py --data bnci2014_001.npz [--jobs 2] [--bns meanonly scalar ...] [--shared]
 """
@@ -28,14 +29,20 @@ RESULTS = os.path.join(
 )
 TUNING_SEEDS = (100, 101)
 FINAL_SEEDS = tuple(range(10))
-BNS = ("meanonly", "scalar", "LW", "ADA", "SQRT")
+BNS = ("meanonly", "scalar", "LW", "ADA", "SQRT", "SQRTS")
 # grid, and bounds of the extensions, of each hyperparameter
-GRIDS = {"lr": ((3e-3, 1e-2, 3e-2), (1e-4, 0.3)), "alpha": ((0.03, 0.1, 0.3), (0.01, 0.9))}
-STAGES = (("lr",), ("alpha",))
+GRIDS = {
+    "lr": ((3e-3, 1e-2, 3e-2), (1e-4, 0.3)),
+    "alpha": ((0.03, 0.1, 0.3), (0.01, 0.9)),
+    "theta": ((0.2, 0.4, 0.6, 0.8, 0.9, 1.0), (0.2, 1.0)),
+}
+STAGES = (("lr",), ("alpha",), ("theta",))
 
 
 def path(arm, hp, seed):
     name = f"{arm}_lr{hp['lr']:g}_b{hp['batch']}_m{hp['momentum']:g}_a{hp['alpha']:g}"
+    if arm.split("_")[1] == "SQRTS":
+        name += f"_t{hp['theta']:g}"
     return os.path.join(RESULTS, f"{name}_seed{seed}.json")
 
 
@@ -74,7 +81,11 @@ def select(arm):
     bn = arm.split("_")[1]
     hp = dict(HP)
     for keys in STAGES:
-        keys = [k for k in keys if k != "alpha" or bn in ADAPTIVE]
+        keys = [
+            k
+            for k in keys
+            if (k != "alpha" or bn in ADAPTIVE) and (k != "theta" or bn == "SQRTS")
+        ]
         if not keys:
             continue
         values = {k: grid(arm, k) for k in keys}

@@ -5,7 +5,8 @@ The model is yetanotherspdnet.model.SPDnet with one batch norm after the first l
 - "dom_<bn>_<bias>": BatchNormSPDDomain, one batch norm per subject (running statistics per subject),
   bias shared by all subjects ("shared") or one per subject ("domain"), batches of a single subject;
 with <bn> in "meanonly" (centring only, GAH mean, as in riemannian-fl-eeg), "scalar" (mean and scalar variance,
-AI mean), and the full modes "LW" ("ledoit_wolf"), "ADA0" ("adaptive"), "ADA" ("adaptive_running") and "SQRT" ("sqrt").
+AI mean), and the full modes "LW" ("ledoit_wolf"), "ADA0" ("adaptive"), "ADA" ("adaptive_running"), "SQRT" ("sqrt")
+and "SQRTS" ("sqrt" with the shrinkage theta toward the scalar normalization).
 Per subject: the stratified split 60/20/20 of train_bnci.py (same seeds, hence the same test trials).
 One geometric scale fitted on all training trials, ReEig floor at the 15th percentile of the training spectrum
 after the initial BiMap. Adam, learning rate halved after 10 epochs without a better validation accuracy, training
@@ -54,14 +55,24 @@ BN = {
     "ADA0": FULL | {"batchnorm_tensor_full_mode": "adaptive"},
     "ADA": FULL | {"batchnorm_tensor_full_mode": "adaptive_running"},
     "SQRT": FULL | {"batchnorm_tensor_full_mode": "sqrt"},
+    "SQRTS": FULL | {"batchnorm_tensor_full_mode": "sqrt"},
 }
 ARMS = tuple(f"pool_{bn}" for bn in BN) + tuple(
     f"dom_{bn}_{bias}" for bn in BN for bias in ("shared", "domain")
 )
-ADAPTIVE = ("ADA0", "ADA", "SQRT")  # modes with a batch weight alpha
+ADAPTIVE = ("ADA0", "ADA", "SQRT", "SQRTS")  # modes with a batch weight alpha
 HIDDEN = 16
-# lr: Adam, batch: trials per batch, momentum: running statistics, alpha: batch weight of ADAPTIVE
-HP = {"lr": 1e-2, "batch": 32, "momentum": 0.1, "alpha": 0.1, "epochs": 200, "patience": 30}
+# lr: Adam, batch: trials per batch, momentum: running statistics, alpha: batch weight of ADAPTIVE,
+# theta: shrinkage of SQRTS
+HP = {
+    "lr": 1e-2,
+    "batch": 32,
+    "momentum": 0.1,
+    "alpha": 0.1,
+    "theta": 0.5,
+    "epochs": 200,
+    "patience": 30,
+}
 
 
 def split(labels, subjects, seed):
@@ -126,6 +137,8 @@ def train(data, arm, seed, hp):
     options = {"batchnorm_momentum": hp["momentum"]}
     if bn in ADAPTIVE:
         options["batchnorm_tensor_adaptive_momentum"] = hp["alpha"]
+    if bn == "SQRTS":
+        options["batchnorm_tensor_shrinkage"] = hp["theta"]
     if kind == "dom":
         options["batchnorm_n_domains"] = len(np.unique(subjects))
         options["batchnorm_bias_mode"] = arm.split("_")[2]
