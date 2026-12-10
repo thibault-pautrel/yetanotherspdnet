@@ -7,7 +7,8 @@ The model is yetanotherspdnet.model.SPDnet with one batch norm after the first l
 with <bn> in "meanonly" (centring only, GAH mean, as in riemannian-fl-eeg), "scalar" (mean and scalar variance,
 AI mean), and the full modes "LW" ("ledoit_wolf"), "ADA0" ("adaptive"), "ADA" ("adaptive_running"), "SQRT" ("sqrt")
 and "SQRTS" ("sqrt" with the shrinkage theta toward the scalar normalization). Control "FIXB": "sqrt" with
-theta = 1 (scalar normalization) and the full bias frozen at its initial value.
+theta = 1 (scalar normalization) and the full bias frozen at its initial value. "DIAG": diagonal tensor, its bias
+initialized at I / sqrt(dim) as the full one (instead of I).
 Per subject: the stratified split 60/20/20 of train_bnci.py (same seeds, hence the same test trials).
 One geometric scale fitted on all training trials, ReEig floor at the 15th percentile of the training spectrum
 after the initial BiMap. Adam, learning rate halved after 10 epochs without a better validation accuracy, training
@@ -30,6 +31,7 @@ from sklearn.model_selection import train_test_split
 from torch import nn
 
 from yetanotherspdnet.model import SPDnet
+from yetanotherspdnet.nn.batchnorm import BatchNormSPDBase
 
 
 RESULTS = os.path.join(
@@ -42,6 +44,17 @@ FULL = {
     "batchnorm_tensor_format": "full",
 }
 BN = {
+    # baselines: no BN, Brooks et al. 2019 (centring only, AI mean), Kobler et al. 2022 (AI mean and scalar variance;
+    # with one BN per domain and a shared bias: SPDDSMBN)
+    "none": {"batchnorm": False},
+    "brooks": {
+        "batchnorm_type": "mean_only",
+        "batchnorm_mean_type": "affine_invariant",
+    },
+    "kobler": {
+        "batchnorm_type": "mean_var_scalar",
+        "batchnorm_mean_type": "affine_invariant",
+    },
     # BN of riemannian-fl-eeg: centring only, GAH mean
     "meanonly": {
         "batchnorm_type": "mean_only",
@@ -57,6 +70,7 @@ BN = {
     "ADA": FULL | {"batchnorm_tensor_full_mode": "adaptive_running"},
     "SQRT": FULL | {"batchnorm_tensor_full_mode": "sqrt"},
     "SQRTS": FULL | {"batchnorm_tensor_full_mode": "sqrt"},
+    "DIAG": FULL | {"batchnorm_tensor_format": "diagonal"},
     "FIXB": FULL
     | {"batchnorm_tensor_full_mode": "sqrt", "batchnorm_tensor_shrinkage": 1.0},
 }
@@ -67,6 +81,7 @@ ADAPTIVE = ("ADA0", "ADA", "SQRT", "SQRTS")  # modes with a batch weight alpha
 HIDDEN = 16
 # lr: Adam, batch: trials per batch, momentum: running statistics, alpha: batch weight of ADAPTIVE,
 # theta: shrinkage of SQRTS
+# reestimate: also evaluate with the running statistics recomputed after training (see reestimate)
 HP = {
     "lr": 1e-2,
     "batch": 32,
@@ -112,6 +127,32 @@ def batches(train, domains, single_domain, size):
     return [out[i] for i in torch.randperm(len(out)).tolist()]
 
 
+def _cumulative_step(module, args):
+    """step 1/k at the k-th batch seen by the batch norm (forward pre-hook)"""
+    module.n_batches_reestimate += 1
+    module.momentum = 1 / module.n_batches_reestimate
+
+
+def reestimate(model, X, domains, train, single_domain, size):
+    """
+    Running statistics of every batch norm recomputed after training, without gradient, as averages over the
+    training batches (M. Gallet, revue technique BN, 2026): step 1/k at the k-th batch, or for the full tensor the
+    warm-up of the layer, from its first batch
+    """
+    for module in model.modules():
+        if isinstance(module, BatchNormSPDBase):
+            if hasattr(module, "num_batches_tracked"):
+                module.num_batches_tracked.zero_()
+                module.momentum = 0.0
+            else:
+                module.n_batches_reestimate = 0
+                module.register_forward_pre_hook(_cumulative_step)
+    model.train()
+    with torch.no_grad():
+        for batch in batches(train, domains.numpy(), single_domain, size):
+            model(X[batch], domains[batch])
+
+
 def run(job):
     data, arm, seed, hp, path = job
     if os.path.exists(path):
@@ -149,11 +190,16 @@ def train(data, arm, seed, hp):
         X.shape[-1],
         [HIDDEN],
         int(labels.max()) + 1,
-        batchnorm=True,
         vec_type="vech",
-        **BN[bn],
+        **({"batchnorm": True} | BN[bn]),
         **options,
     )
+    if bn == "DIAG":
+        for module in model.modules():
+            if getattr(module, "tensor_format", None) == "diagonal":
+                module.Tensorbias = torch.full(
+                    (module.dim,), module.dim**-0.5, dtype=torch.float64
+                )
     if bn == "FIXB":
         for name, p in model.named_parameters():
             if "Tensorbias" in name:
@@ -212,6 +258,14 @@ def train(data, arm, seed, hp):
         "epoch": best[2],
         "curve": curve,
     }
+    if hp.get("reestimate"):
+        reestimate(model, X, domains, parts["train"], kind == "dom", hp["batch"])
+        out["val_reestimated"] = float(correct(parts["val"]).mean())
+        hits = correct(test)
+        out["test_reestimated"] = float(hits.mean())
+        out["test_subject_reestimated"] = {
+            int(s): float(hits[subjects[test] == s].mean()) for s in np.unique(subjects)
+        }
     return out
 
 

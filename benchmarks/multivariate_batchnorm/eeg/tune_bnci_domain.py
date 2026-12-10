@@ -11,6 +11,7 @@ A choice on the edge of its grid adds the next value (x3, not for theta) and the
 Results in results/bnci_tuned/<arm>_lr<lr>_b<batch>_m<momentum>_a<alpha>[_t<theta>]_seed<seed>.json.
 
 Usage: python tune_bnci_domain.py --data bnci2014_001.npz [--jobs 2] [--bns meanonly scalar ...] [--shared]
+       [--arms pool_none pool_brooks ...]
 """
 
 import argparse
@@ -29,7 +30,16 @@ RESULTS = os.path.join(
 )
 TUNING_SEEDS = (100, 101)
 FINAL_SEEDS = tuple(range(10))
-BNS = ("meanonly", "scalar", "LW", "ADA", "SQRT", "SQRTS", "FIXB")
+BNS = ("meanonly", "scalar", "LW", "ADA", "SQRT", "SQRTS", "FIXB", "DIAG")
+# existing Riemannian BNs, tuned as the arms of BNS: no BN, Brooks et al. 2019 with one BN, then one BN per subject
+# with a shared bias, Kobler et al. 2022 with one BN, then one BN per subject with a shared bias (SPDDSMBN)
+BASELINES = (
+    "pool_none",
+    "pool_brooks",
+    "dom_brooks_shared",
+    "pool_kobler",
+    "dom_kobler_shared",
+)
 # grid, and bounds of the extensions, of each hyperparameter
 GRIDS = {
     "lr": ((3e-3, 1e-2, 3e-2), (1e-4, 0.3)),
@@ -43,6 +53,8 @@ def path(arm, hp, seed):
     name = f"{arm}_lr{hp['lr']:g}_b{hp['batch']}_m{hp['momentum']:g}_a{hp['alpha']:g}"
     if arm.split("_")[1] == "SQRTS":
         name += f"_t{hp['theta']:g}"
+    if hp.get("reestimate"):
+        name += "_re"
     return os.path.join(RESULTS, f"{name}_seed{seed}.json")
 
 
@@ -106,19 +118,21 @@ def select(arm):
     return [], hp
 
 
-def needed(bns, shared=False):
-    """jobs of the current step: tuning of the per-subject bias, then final runs (of both biases if shared)"""
+def needed(bns, shared=False, arms=()):
+    """jobs of the current step: tuning of the per-subject bias of bns and of the other arms, then final runs (of
+    both biases of bns if shared). Settings selected by bn, and by arm for the other arms"""
     jobs, selected = [], {}
-    for bn in bns:
-        tuning, hp = select(f"dom_{bn}_domain")
+    for key in list(bns) + list(arms):
+        tuning, hp = select(key if key in arms else f"dom_{key}_domain")
         jobs += tuning
-        selected[bn] = hp
+        selected[key] = hp
     if not jobs:
-        for bn, hp in selected.items():
-            jobs += [(f"dom_{bn}_domain", hp, s) for s in FINAL_SEEDS]
+        for key, hp in selected.items():
+            arm = key if key in arms else f"dom_{key}_domain"
+            jobs += [(arm, hp, s) for s in FINAL_SEEDS]
     if shared and not [j for j in jobs if not os.path.exists(path(*j))]:
-        for bn, hp in selected.items():
-            jobs += [(f"dom_{bn}_shared", hp, s) for s in FINAL_SEEDS]
+        for bn in bns:
+            jobs += [(f"dom_{bn}_shared", selected[bn], s) for s in FINAL_SEEDS]
     return [j for j in jobs if not os.path.exists(path(*j))], selected
 
 
@@ -128,13 +142,14 @@ if __name__ == "__main__":
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--bns", nargs="*", default=BNS)
     parser.add_argument("--shared", action="store_true")
+    parser.add_argument("--arms", nargs="*", default=[], help="e.g. the BASELINES")
     args = parser.parse_args()
     os.makedirs(RESULTS, exist_ok=True)
     npz = np.load(args.data)
     data = (npz["covariances"], npz["labels"], npz["subjects"])
     with Pool(args.jobs) as pool:
         while True:
-            jobs, selected = needed(args.bns, args.shared)
+            jobs, selected = needed(args.bns, args.shared, args.arms)
             if not jobs:
                 break
             # slowest first: the GAH mean, then the full modes
