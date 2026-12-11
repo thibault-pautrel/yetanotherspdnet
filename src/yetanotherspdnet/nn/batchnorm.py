@@ -1430,9 +1430,11 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             Default is 0.1
 
         tensor_shrinkage : float, optional
-            "sqrt" mode only: weight theta of the scalar normalization. The whitening matrix W
-            of the covariance tensor C becomes (1 - theta) * W + theta * (tr(C) / dim)^(-1/2) * I,
-            from W (theta = 0) to the scalar normalization (theta = 1), without eigenvalue decomposition.
+            Full format only: weight theta of the scalar normalization. The normalization matrix
+            C^(-1/2) of the covariance tensor C becomes (1 - theta) * C^(-1/2) + theta * (tr(C) / dim)^(-1/2) * I,
+            from the whitening (theta = 0) to the scalar normalization (theta = 1).
+            In "sqrt" mode, theta is 0 or 1 only: its whitening matrix is Q C^(-1/2), with an orthogonal Q
+            that drifts during training, and Q cannot be removed without eigenvalue decomposition.
             Default is 0.0
 
         device: torch.device, optional
@@ -1454,11 +1456,18 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             f"expected tensor_full_mode in {full_modes}, got {tensor_full_mode}"
         )
         self.tensor_full_mode = tensor_full_mode
-        self.tensor_adaptive_momentum = tensor_adaptive_momentum
         self.is_sqrt = tensor_format == "full" and tensor_full_mode == "sqrt"
-        assert tensor_shrinkage == 0.0 or self.is_sqrt, (
-            "tensor_shrinkage is only available in sqrt mode"
+        # "sqrt": a batch weight 1 would leave nothing to update (division by 0)
+        assert 0 < tensor_adaptive_momentum <= 1 and (
+            not self.is_sqrt or tensor_adaptive_momentum < 1
+        ), "expected tensor_adaptive_momentum in (0, 1], and < 1 in sqrt mode"
+        self.tensor_adaptive_momentum = tensor_adaptive_momentum
+        assert tensor_shrinkage == 0.0 or tensor_format == "full", (
+            "tensor_shrinkage is only available with tensor_format='full'"
         )
+        assert 0 <= tensor_shrinkage <= 1 and (
+            not self.is_sqrt or tensor_shrinkage in (0.0, 1.0)
+        ), "tensor_shrinkage must be in [0, 1], and 0 or 1 in sqrt mode"
         self.tensor_shrinkage = tensor_shrinkage
 
         super().__init__(
@@ -1710,7 +1719,12 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             CovTensor_inv_sqrtm = self._running_inv_sqrtm()
         else:
             CovTensor_inv_sqrtm = InvSqrtmSPD.apply(CovTensor)
-        return data @ CovTensor_inv_sqrtm.T
+        if self.tensor_shrinkage == 0.0:
+            return data @ CovTensor_inv_sqrtm.T
+        var = torch.trace(CovTensor) / self.dim
+        return (
+            1 - self.tensor_shrinkage
+        ) * data @ CovTensor_inv_sqrtm.T + self.tensor_shrinkage * data / torch.sqrt(var)
 
     @torch.no_grad()
     def _running_inv_sqrtm(self) -> torch.Tensor:
@@ -1732,16 +1746,13 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         """
         Normalize Fisher vectors with the whitening matrix T_P M T_P^T, with WhiteTensor = (P, M, var)
         and T_P the action vech(Z) -> vech(P Z P^T) of the orthogonal matrix P,
-        shrunk toward var^(-1/2) * I with weight tensor_shrinkage
+        or with tensor_shrinkage = 1 by var^(-1/2), var = tr(C) / dim
         """
         P, M, var = WhiteTensor
+        if self.tensor_shrinkage == 1.0:
+            return data / torch.sqrt(var)
         data_ref = sym_kron_coordinates_action(data, P.T)
-        data_white = sym_kron_coordinates_action(data_ref @ M.T, P)
-        if self.tensor_shrinkage == 0.0:
-            return data_white
-        return (
-            1 - self.tensor_shrinkage
-        ) * data_white + self.tensor_shrinkage * data / torch.sqrt(var)
+        return sym_kron_coordinates_action(data_ref @ M.T, P)
 
     def _tensor_bias_diagonal(
         self, data: torch.Tensor, Tensorbias: torch.Tensor
@@ -1972,6 +1983,9 @@ class BatchNormSPDDomain(nn.Module):
         data_transformed = torch.empty_like(data)
         for domain in torch.unique(domains).tolist():
             mask = domains == domain
+            assert not self.training or mask.sum() >= 2, (
+                f"domain {domain} has a single sample in this training batch"
+            )
             data_transformed[mask] = self.batchnorms[domain](data[mask])
         return data_transformed
 

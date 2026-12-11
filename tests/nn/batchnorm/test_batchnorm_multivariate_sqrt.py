@@ -201,10 +201,10 @@ def test_reload_keeps_running_statistics(generator, dtype):
 
 @pytest.mark.parametrize("mean", MEANS)
 def test_shrinkage_variance(mean, generator, dtype):
-    """The variance of the shrinkage is tr(C) / dim, with C the estimate of "adaptive_running",
+    """The scalar variance of "sqrt" is tr(C) / dim, with C the estimate of "adaptive_running",
     in training and in inference"""
     run = make_layer(3, mean, "parallel_transport", "adaptive_running", momentum=0.05)
-    sqrt = make_layer(3, mean, "parallel_transport", "sqrt", momentum=0.05, shrinkage=0.5)
+    sqrt = make_layer(3, mean, "parallel_transport", "sqrt", momentum=0.05, shrinkage=1.0)
     with torch.no_grad():
         for _ in range(10):
             X = random_SPD(3, 5, cond=20, dtype=dtype, generator=generator)
@@ -221,17 +221,61 @@ def test_shrinkage_variance(mean, generator, dtype):
 
 
 @pytest.mark.parametrize("shrinkage", [0.0, 0.3, 1.0])
-def test_shrinkage_interpolates(shrinkage, generator, dtype):
-    """The normalization is (1 - theta) * whitening + theta * scalar normalization"""
-    layer = make_layer(3, MEANS[0], "parallel_transport", "sqrt", shrinkage=shrinkage)
+@pytest.mark.parametrize("full_mode", ["adaptive_running", "ledoit_wolf"])
+def test_shrinkage_is_symmetric(shrinkage, full_mode, generator, dtype):
+    """The normalization matrix is (1 - theta) C^(-1/2) + theta (tr(C) / dim)^(-1/2) I,
+    in training and in inference"""
+    layer = make_layer(3, MEANS[0], "parallel_transport", full_mode, shrinkage=shrinkage)
+    X = random_SPD(3, 8, cond=20, dtype=dtype, generator=generator)
+    eye = torch.eye(layer.dim, dtype=dtype)
+
+    def expected(data, C):
+        w, V = torch.linalg.eigh(C)
+        N = (1 - shrinkage) * (V / torch.sqrt(w)) @ V.T + shrinkage * eye / torch.sqrt(
+            torch.trace(C) / layer.dim
+        )
+        return data @ N.T
+
+    with torch.no_grad():
+        params, batch, data = layer._get_norm_parameters(X)
+        assert_close(layer._tensor_norm_full(data, params[1]), expected(data, params[1]))
+        layer._update_running_parameters(params, batch)
+        C = layer.running_covTensor
+        assert_close(layer._tensor_norm_full(data, C), expected(data, C))
+
+
+def test_sqrt_shrinkage_one_is_the_scalar_normalization(generator, dtype):
+    layer = make_layer(3, MEANS[0], "parallel_transport", "sqrt", shrinkage=1.0)
     X = random_SPD(3, 8, cond=20, dtype=dtype, generator=generator)
     with torch.no_grad():
         params, _, data = layer._get_norm_parameters(X)
-        P, M, var = params[1]
-        expected = (1 - shrinkage) * data @ white_matrix(P, M).T + shrinkage * data / torch.sqrt(var)
-        assert_close(layer._tensor_norm_white(data, params[1]), expected)
+        assert_close(layer._tensor_norm_white(data, params[1]), data / torch.sqrt(params[1][2]))
 
 
-def test_shrinkage_only_in_sqrt_mode():
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(full_mode="sqrt", shrinkage=0.5),
+        dict(full_mode="adaptive_running", shrinkage=1.5),
+        dict(full_mode="adaptive_running", mode_format="diagonal", shrinkage=0.5),
+    ],
+)
+def test_shrinkage_rejected(kwargs):
     with pytest.raises(AssertionError):
-        make_layer(3, MEANS[0], "parallel_transport", "adaptive_running", shrinkage=0.5)
+        batchnorm.BatchNormSPDMeanMultivariateVariance(
+            n_features=3,
+            tensor_format=kwargs.get("mode_format", "full"),
+            tensor_full_mode=kwargs["full_mode"],
+            tensor_shrinkage=kwargs["shrinkage"],
+            dtype=torch.float64,
+        )
+
+
+def test_adaptive_momentum_rejected():
+    with pytest.raises(AssertionError):
+        batchnorm.BatchNormSPDMeanMultivariateVariance(
+            n_features=3,
+            tensor_format="full",
+            tensor_full_mode="sqrt",
+            tensor_adaptive_momentum=1.0,
+        )

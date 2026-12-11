@@ -164,8 +164,8 @@ class SPDnet(nn.Module):
             Default is 0.1
 
         batchnorm_tensor_shrinkage : float, optional
-            "sqrt" mode only: weight of the scalar normalization in the whitening matrix.
-            Default is 0.0
+            Full format only: weight of the scalar normalization in the normalization matrix
+            (0 or 1 in "sqrt" mode). Default is 0.0
 
         batchnorm_n_domains : int | None, optional
             If not None, each batchnorm layer is a BatchNormSPDDomain with this number of domains,
