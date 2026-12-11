@@ -148,22 +148,6 @@ def test_same_running_covariance(mean, generator, dtype):
     assert_close(W @ ada.running_covTensor @ W.T, eye, rtol=1e-8, atol=1e-8)
 
 
-def test_inference_cache(generator, dtype):
-    """The cached inverse square root follows the running covariance, also after load_state_dict"""
-    layer = make_layer(3, MEANS[0], "parallel_transport", "adaptive")
-    X = random_SPD(3, 10, cond=10, dtype=dtype, generator=generator)
-    layer(X)
-    layer.eval()
-    first = layer(X)
-    assert_close(layer(X), first)
-    other = make_layer(3, MEANS[0], "parallel_transport", "adaptive")
-    other(random_SPD(3, 10, cond=10, dtype=dtype, generator=generator))
-    layer.load_state_dict(other.state_dict())
-    other.eval()
-    assert_close(layer(X), other(X))
-    assert not torch.allclose(layer(X), first)
-
-
 @pytest.mark.parametrize("mean", MEANS)
 def test_adaptive_running_matches_sqrt(mean, generator, dtype):
     """ "adaptive_running" and "sqrt" have the same training estimate: the matrix of "sqrt" whitens it"""
@@ -175,7 +159,7 @@ def test_adaptive_running_matches_sqrt(mean, generator, dtype):
             X = random_SPD(3, 5, cond=20, dtype=dtype, generator=generator)
             params_run, batch_run, _ = run._get_norm_parameters(X)
             params_sqrt, batch_sqrt, _ = sqrt._get_norm_parameters(X)
-            W = white_matrix(*params_sqrt[1][:2])
+            W = white_matrix(*params_sqrt[1])
             assert_close(W @ params_run[1] @ W.T, eye, rtol=1e-8, atol=1e-8)
             for lay, params, batch in (
                 (run, params_run, batch_run),
@@ -197,27 +181,6 @@ def test_reload_keeps_running_statistics(generator, dtype):
     other(X)
     assert_close(other.running_covTensor, layer.running_covTensor)
     assert other.num_batches_tracked == 6
-
-
-@pytest.mark.parametrize("mean", MEANS)
-def test_shrinkage_variance(mean, generator, dtype):
-    """The scalar variance of "sqrt" is tr(C) / dim, with C the estimate of "adaptive_running",
-    in training and in inference"""
-    run = make_layer(3, mean, "parallel_transport", "adaptive_running", momentum=0.05)
-    sqrt = make_layer(3, mean, "parallel_transport", "sqrt", momentum=0.05, shrinkage=1.0)
-    with torch.no_grad():
-        for _ in range(10):
-            X = random_SPD(3, 5, cond=20, dtype=dtype, generator=generator)
-            params_run, batch_run, _ = run._get_norm_parameters(X)
-            params_sqrt, batch_sqrt, _ = sqrt._get_norm_parameters(X)
-            assert_close(params_sqrt[1][2], torch.trace(params_run[1]) / run.dim)
-            for lay, params, batch in (
-                (run, params_run, batch_run),
-                (sqrt, params_sqrt, batch_sqrt),
-            ):
-                lay._update_running_parameters(params, batch)
-                lay.training_step += 1
-    assert_close(sqrt.running_var, torch.trace(run.running_covTensor) / run.dim)
 
 
 @pytest.mark.parametrize("shrinkage", [0.0, 0.3, 1.0])
@@ -244,27 +207,19 @@ def test_shrinkage_is_symmetric(shrinkage, full_mode, generator, dtype):
         assert_close(layer._tensor_norm_full(data, C), expected(data, C))
 
 
-def test_sqrt_shrinkage_one_is_the_scalar_normalization(generator, dtype):
-    layer = make_layer(3, MEANS[0], "parallel_transport", "sqrt", shrinkage=1.0)
-    X = random_SPD(3, 8, cond=20, dtype=dtype, generator=generator)
-    with torch.no_grad():
-        params, _, data = layer._get_norm_parameters(X)
-        assert_close(layer._tensor_norm_white(data, params[1]), data / torch.sqrt(params[1][2]))
-
-
 @pytest.mark.parametrize(
     "kwargs",
     [
-        dict(full_mode="sqrt", shrinkage=0.5),
+        dict(full_mode="sqrt", shrinkage=1.0),
         dict(full_mode="adaptive_running", shrinkage=1.5),
-        dict(full_mode="adaptive_running", mode_format="diagonal", shrinkage=0.5),
+        dict(full_mode="adaptive_running", tensor_format="diagonal", shrinkage=0.5),
     ],
 )
 def test_shrinkage_rejected(kwargs):
     with pytest.raises(AssertionError):
         batchnorm.BatchNormSPDMeanMultivariateVariance(
             n_features=3,
-            tensor_format=kwargs.get("mode_format", "full"),
+            tensor_format=kwargs.get("tensor_format", "full"),
             tensor_full_mode=kwargs["full_mode"],
             tensor_shrinkage=kwargs["shrinkage"],
             dtype=torch.float64,

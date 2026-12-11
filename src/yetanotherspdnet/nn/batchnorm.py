@@ -1430,11 +1430,11 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             Default is 0.1
 
         tensor_shrinkage : float, optional
-            Full format only: weight theta of the scalar normalization. The normalization matrix
-            C^(-1/2) of the covariance tensor C becomes (1 - theta) * C^(-1/2) + theta * (tr(C) / dim)^(-1/2) * I,
-            from the whitening (theta = 0) to the scalar normalization (theta = 1).
-            In "sqrt" mode, theta is 0 or 1 only: its whitening matrix is Q C^(-1/2), with an orthogonal Q
-            that drifts during training, and Q cannot be removed without eigenvalue decomposition.
+            Full format only, except "sqrt": weight theta of the scalar normalization. The normalization
+            matrix C^(-1/2) of the covariance tensor C becomes (1 - theta) * C^(-1/2) + theta * (tr(C) / dim)^(-1/2) * I,
+            from the whitening (theta = 0) to the scalar normalization (theta = 1, without eigenvalue decomposition).
+            "sqrt" has no shrinkage: its whitening matrix is Q C^(-1/2), with an orthogonal Q that drifts during
+            training, and Q cannot be removed without eigenvalue decomposition.
             Default is 0.0
 
         device: torch.device, optional
@@ -1462,12 +1462,10 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             not self.is_sqrt or tensor_adaptive_momentum < 1
         ), "expected tensor_adaptive_momentum in (0, 1], and < 1 in sqrt mode"
         self.tensor_adaptive_momentum = tensor_adaptive_momentum
-        assert tensor_shrinkage == 0.0 or tensor_format == "full", (
-            "tensor_shrinkage is only available with tensor_format='full'"
+        assert tensor_shrinkage == 0.0 or (tensor_format == "full" and not self.is_sqrt), (
+            "tensor_shrinkage is only available with tensor_format='full', except in sqrt mode"
         )
-        assert 0 <= tensor_shrinkage <= 1 and (
-            not self.is_sqrt or tensor_shrinkage in (0.0, 1.0)
-        ), "tensor_shrinkage must be in [0, 1], and 0 or 1 in sqrt mode"
+        assert 0 <= tensor_shrinkage <= 1, "tensor_shrinkage must be in [0, 1]"
         self.tensor_shrinkage = tensor_shrinkage
 
         super().__init__(
@@ -1542,11 +1540,6 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
                     "running_rotation",
                     torch.eye(self.n_features, dtype=self.dtype, device=self.device),
                 )
-                # running tr(C) / dim, for tensor_shrinkage
-                self.register_buffer(
-                    "running_var",
-                    torch.tensor(1.0, dtype=self.dtype, device=self.device),
-                )
             # set running tensor
             if not self.is_sqrt:
                 self.register_buffer(
@@ -1578,7 +1571,6 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         self.running_mean = mean.clone()
         if self.is_sqrt:
             self.running_whiteTensor = eye / torch.sqrt(m0)
-            self.running_var = m0
         else:
             self.running_covTensor = m0 * eye
         if self.tensor_full_mode == "adaptive":
@@ -1639,20 +1631,14 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         """
         Auxiliary function for computing the whitening matrix of the adaptive covariance
         tensor of Fisher vectors, with the running covariance tensor as memory.
-        It is returned as (P, M, var), with var = tr(C) / dim, see _tensor_norm_white
+        It is returned as (P, M), see _tensor_norm_white
         """
         P = self._transport_rotation(self.running_mean, mean) @ self.running_rotation
         data_fisher_vec_ref = sym_kron_coordinates_action(data_fisher_vec, P.T)
         M = _rank_k_whitening_update(
             self.running_whiteTensor, data_fisher_vec_ref, self.tensor_adaptive_momentum
         )
-        # the trace is linear and invariant under the (orthogonal) transport
-        var = (
-            1 - self.tensor_adaptive_momentum
-        ) * self.running_var + self.tensor_adaptive_momentum * SampleVariance.apply(
-            data_fisher_vec
-        ).mean()
-        return P, M, var
+        return P, M
 
     def _init_bias_parameters(self) -> None:
         """
@@ -1715,42 +1701,25 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         """
         Normalize Fisher vectors with full tensor
         """
-        if CovTensor is self.running_covTensor:
-            CovTensor_inv_sqrtm = self._running_inv_sqrtm()
-        else:
-            CovTensor_inv_sqrtm = InvSqrtmSPD.apply(CovTensor)
         if self.tensor_shrinkage == 0.0:
-            return data @ CovTensor_inv_sqrtm.T
-        var = torch.trace(CovTensor) / self.dim
-        return (
-            1 - self.tensor_shrinkage
-        ) * data @ CovTensor_inv_sqrtm.T + self.tensor_shrinkage * data / torch.sqrt(var)
-
-    @torch.no_grad()
-    def _running_inv_sqrtm(self) -> torch.Tensor:
-        """
-        Inverse square root of the running covariance, recomputed only when it changes
-        (new tensor after an update or a device change, in-place copy by load_state_dict)
-        """
-        C = self.running_covTensor
-        cache = getattr(self, "_inv_sqrtm_cache", None)
-        if cache is None or cache[0] is not C or cache[1] != C._version:
-            self._inv_sqrtm_cache = (C, C._version, InvSqrtmSPD.apply(C))
-        return self._inv_sqrtm_cache[2]
+            return data @ InvSqrtmSPD.apply(CovTensor).T
+        data_scalar = data / torch.sqrt(torch.trace(CovTensor) / self.dim)
+        if self.tensor_shrinkage == 1.0:
+            return data_scalar
+        return (1 - self.tensor_shrinkage) * data @ InvSqrtmSPD.apply(
+            CovTensor
+        ).T + self.tensor_shrinkage * data_scalar
 
     def _tensor_norm_white(
         self,
         data: torch.Tensor,
-        WhiteTensor: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        WhiteTensor: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         """
-        Normalize Fisher vectors with the whitening matrix T_P M T_P^T, with WhiteTensor = (P, M, var)
-        and T_P the action vech(Z) -> vech(P Z P^T) of the orthogonal matrix P,
-        or with tensor_shrinkage = 1 by var^(-1/2), var = tr(C) / dim
+        Normalize Fisher vectors with the whitening matrix T_P M T_P^T, with WhiteTensor = (P, M)
+        and T_P the action vech(Z) -> vech(P Z P^T) of the orthogonal matrix P
         """
-        P, M, var = WhiteTensor
-        if self.tensor_shrinkage == 1.0:
-            return data / torch.sqrt(var)
+        P, M = WhiteTensor
         data_ref = sym_kron_coordinates_action(data, P.T)
         return sym_kron_coordinates_action(data_ref @ M.T, P)
 
@@ -1819,7 +1788,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         ----------
         parameters : tuple[torch.Tensor, torch.Tensor] of shapes (n_features, n_features) and (dim,) or (dim, dim)
             SPD mean and covariance tensor used for normalization
-            (whitening matrix as (P, M, var) in "sqrt" mode)
+            (whitening matrix as (P, M) in "sqrt" mode)
 
         parameters_batch : tuple[torch.Tensor, torch.Tensor] of shapes (n_features, n_features) and (dim,) or (dim, dim)
             SPD mean and covariance tensor of the batch of data
@@ -1847,9 +1816,6 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             self.running_whiteTensor = _rank_k_whitening_update(
                 self.running_whiteTensor, data_fisher_vec_ref, step
             )
-            self.running_var = (1 - step) * self.running_var + step * SampleVariance.apply(
-                parameters_batch[1]
-            ).mean().detach()
             R = self._transport_rotation(parameters[0], new_running_mean) @ P
             # orthogonal polar factor, against the accumulation of rounding errors
             U, _, Vh = torch.linalg.svd(R)
@@ -1870,7 +1836,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         """
         running_mean = self.running_mean
         running_covTensor = (
-            (self.running_rotation, self.running_whiteTensor, self.running_var)
+            (self.running_rotation, self.running_whiteTensor)
             if self.is_sqrt
             else self.running_covTensor
         )
