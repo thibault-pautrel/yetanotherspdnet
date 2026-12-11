@@ -42,7 +42,7 @@ BNS = ("meanonly", "kobler", "DIAG", "LW", "ADA", "SQRT", "ADAS", "SCALF")
 SCOPES = {"dom": "dom_{}_domain", "pool": "pool_{}"}
 PROTOCOL = HP | {"select": "loss", "precise": True, "patience": 20}
 TUNING_SEEDS = (100, 101)
-FINAL_SEEDS = tuple(range(10))
+FINAL_SEEDS = tuple(range(5))
 # grid, and bounds of the extensions (factor 3, or the bounds themselves for theta)
 GRIDS = {
     "lr": ((1e-3, 3e-3, 1e-2), (1e-4, 0.3)),

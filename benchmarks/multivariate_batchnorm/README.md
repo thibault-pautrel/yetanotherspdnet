@@ -33,7 +33,7 @@ python plot.py
   Same test trials as `train_bnci.py`. Model selection and evaluation with "precise" statistics, recomputed from all
   training trials.
 - `protocol_bnci.py`: the protocol of the comparison. For each arm, learning rate, then alpha (ADA, SQRT, ADAS, SCALF),
-  then theta (ADAS), tuned on two seeds by validation accuracy, then 10 final seeds. One batch norm per subject with a
+  then theta (ADAS), tuned on two seeds by validation accuracy, then 5 final seeds. One batch norm per subject with a
   bias per subject (`--scopes dom`), or one batch norm for all subjects (`--scopes pool`).
 - `summarize_bnci.py`, `summarize_bnci_mbn.py`: test accuracy of `train_bnci.py` and `protocol_bnci.py`.
 
