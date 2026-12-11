@@ -517,12 +517,9 @@ class SPDnet(nn.Module):
             f"  batchnorm_parametrization={self.batchnorm_parametrization},\n"
             f"  batchnorm_parametrization_mode={self.batchnorm_parametrization_mode},\n"
             f"  batchnorm_n_steps_ref_update={self.batchnorm_n_steps_ref_update},\n"
-            f"  batchnorm_tensor_format={self.batchnorm_tensor_format},\n"
-            f"  batchnorm_tensor_full_mode={self.batchnorm_tensor_full_mode},\n"
-            f"  batchnorm_tensor_adaptive_momentum={self.batchnorm_tensor_adaptive_momentum},\n"
-            f"  batchnorm_tensor_shrinkage={self.batchnorm_tensor_shrinkage},\n"
-            f"  batchnorm_n_domains={self.batchnorm_n_domains},\n"
-            f"  batchnorm_bias_mode={self.batchnorm_bias_mode},\n"
+            # only when used: the hashes of the existing configurations stay valid
+            f"{self._multivariate_repr()}"
+            f"{self._domains_repr()}"
             f"  vec_type='{self.vec_type}',\n"
             f"  use_logeig={self.use_logeig},\n"
             f"  device={self.device},\n"
@@ -562,6 +559,26 @@ class SPDnet(nn.Module):
             string += f"  ({len(self.spdnet_layers) + 2}). Softmax(dim=-1)\n"
 
         return string
+
+    def _multivariate_repr(self) -> str:
+        """Lines of __repr__ for the options of the multivariate batchnorm, if used"""
+        if not self.batchnorm or self.batchnorm_type != "mean_var_multivariate":
+            return ""
+        return (
+            f"  batchnorm_tensor_format={self.batchnorm_tensor_format},\n"
+            f"  batchnorm_tensor_full_mode={self.batchnorm_tensor_full_mode},\n"
+            f"  batchnorm_tensor_adaptive_momentum={self.batchnorm_tensor_adaptive_momentum},\n"
+            f"  batchnorm_tensor_shrinkage={self.batchnorm_tensor_shrinkage},\n"
+        )
+
+    def _domains_repr(self) -> str:
+        """Lines of __repr__ for the domain-specific batchnorm, if used"""
+        if not self.batchnorm or self.batchnorm_n_domains is None:
+            return ""
+        return (
+            f"  batchnorm_n_domains={self.batchnorm_n_domains},\n"
+            f"  batchnorm_bias_mode={self.batchnorm_bias_mode},\n"
+        )
 
     def _run_spdnet_layers(
         self, X: torch.Tensor, domains: torch.Tensor | None
