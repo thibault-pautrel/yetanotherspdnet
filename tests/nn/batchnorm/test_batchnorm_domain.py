@@ -149,6 +149,18 @@ class TestBatchNormSPDDomain:
             with pytest.raises(AssertionError):
                 layer(data, wrong)
 
+    def test_unseen_domain(self, generator, dtype):
+        """
+        Test that, in inference, a domain not seen in training is refused
+        """
+        layer = make_layer(batchnorm.BatchNormSPDMean, {}, "shared")
+        data, domains = random_batch(generator, dtype)
+        layer(data[domains < 2], domains[domains < 2])
+        layer.eval()
+        layer(data[domains < 2], domains[domains < 2])
+        with pytest.raises(AssertionError):
+            layer(data, domains)
+
     def test_shared_mean_norm_only(self, generator, dtype):
         """
         Test the shared bias mode with a layer without bias (mean_norm_only)

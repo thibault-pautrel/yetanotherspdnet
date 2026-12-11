@@ -1913,6 +1913,8 @@ class BatchNormSPDDomain(nn.Module):
         self.batchnorms = nn.ModuleList(
             [copy.deepcopy(batchnorm) for _ in range(n_domains)]
         )
+        # domains seen in training: the others have no running statistics
+        self.register_buffer("domains_seen", torch.zeros(n_domains, dtype=torch.bool))
         if self.bias_mode == "shared":
             # bias parameters are parametrized (see _init_bias_parameters):
             # sharing the parametrization shares the parameter
@@ -1952,6 +1954,11 @@ class BatchNormSPDDomain(nn.Module):
             assert not self.training or mask.sum() >= 2, (
                 f"domain {domain} has a single sample in this training batch"
             )
+            assert self.training or self.domains_seen[domain], (
+                f"domain {domain} was not seen in training"
+            )
+            if self.training:
+                self.domains_seen[domain] = True
             data_transformed[mask] = self.batchnorms[domain](data[mask])
         return data_transformed
 
