@@ -9,10 +9,10 @@ Arms (train_bnci_domain.py): one SPDnet for all subjects, the batch norm in two 
 batches mixing subjects) and "dom_<bn>_domain" (one batch norm and one bias per subject, batches of one subject), for
 <bn> in BNS: centring only (GAH mean), Kobler's scalar variance, the diagonal tensor, and the full tensors LW, ADA,
 SQRT, ADAS (ADA with the shrinkage theta toward the scalar normalization) and SCALF (scalar normalization with the full
-bias).
+bias: ADA with shrinkage 1).
 
 Training (HP of train_bnci_domain.py, with "select": "loss", "precise": True): Adam, batches of 32 trials, the
-learning rate halved after 10 epochs without a lower validation loss, training stopped after 30, at most 200 epochs,
+learning rate halved after 10 epochs without a lower validation loss, training stopped after 20, at most 200 epochs,
 the model of the lowest validation loss, all with the precise statistics.
 Tuning, on the tuning seeds (splits other than those of the final seeds), stage by stage:
 - the learning rate;
@@ -40,7 +40,7 @@ RESULTS = os.path.join(
 )
 BNS = ("meanonly", "kobler", "DIAG", "LW", "ADA", "SQRT", "ADAS", "SCALF")
 SCOPES = {"dom": "dom_{}_domain", "pool": "pool_{}"}
-PROTOCOL = HP | {"select": "loss", "precise": True}
+PROTOCOL = HP | {"select": "loss", "precise": True, "patience": 20}
 TUNING_SEEDS = (100, 101)
 FINAL_SEEDS = tuple(range(10))
 # grid, and bounds of the extensions (factor 3, or the bounds themselves for theta)

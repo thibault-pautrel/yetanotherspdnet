@@ -30,19 +30,22 @@ python plot.py
 - `train_bnci.py`: one SPDNet per subject, batch norm scalar, LW, ADA0, ADA or SQRT.
 - `train_bnci_domain.py`: one SPDnet for all subjects, one domain per subject. Batch norm shared
   by all subjects, or `BatchNormSPDDomain` (statistics per subject, bias shared or per subject).
-  Same test trials as `train_bnci.py`.
-- `tune_bnci_domain.py`: one batch norm per subject, bias per subject (and shared with `--shared`): learning rate,
-  then alpha (ADA, SQRT), tuned on two seeds by validation accuracy, then 10 final seeds.
-- `summarize_bnci.py`, `summarize_bnci_domain.py`, `summarize_bnci_tuned.py`: test accuracy per subject and over
-  subjects.
+  Same test trials as `train_bnci.py`. Model selection and evaluation with "precise" statistics, recomputed from all
+  training trials.
+- `protocol_bnci.py`: the protocol of the comparison. For each arm, learning rate, then alpha (ADA, SQRT, ADAS, SCALF),
+  then theta (ADAS), tuned on two seeds by validation accuracy, then 10 final seeds. One batch norm per subject with a
+  bias per subject (`--scopes dom`), or one batch norm for all subjects (`--scopes pool`).
+- `summarize_bnci.py`, `summarize_bnci_mbn.py`: test accuracy of `train_bnci.py` and `protocol_bnci.py`.
+
+The scripts of the earlier tuning (`tune_bnci_domain.py`, `rerun_bnci_domain.py`, model selection with the running
+statistics) are in the history of the branch, up to commit 6de14a1.
 
 ```
 cd eeg
 python export_bnci.py
 python train_bnci.py --jobs 6
-python train_bnci_domain.py --jobs 6
 python summarize_bnci.py
-python summarize_bnci_domain.py
-python tune_bnci_domain.py --jobs 2 --shared
-python summarize_bnci_tuned.py
+python protocol_bnci.py --jobs 2 --scopes dom
+python protocol_bnci.py --jobs 2 --scopes pool
+python summarize_bnci_mbn.py
 ```

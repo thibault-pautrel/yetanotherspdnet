@@ -5,10 +5,10 @@ The model is yetanotherspdnet.model.SPDnet with one batch norm after the first l
 - "dom_<bn>_<bias>": BatchNormSPDDomain, one batch norm per subject (running statistics per subject),
   bias shared by all subjects ("shared") or one per subject ("domain"), batches of a single subject;
 with <bn> in "meanonly" (centring only, GAH mean, as in riemannian-fl-eeg), "scalar" (mean and scalar variance,
-AI mean), and the full modes "LW" ("ledoit_wolf"), "ADA0" ("adaptive"), "ADA" ("adaptive_running"), "SQRT" ("sqrt")
-"ADAS" ("adaptive_running" with the shrinkage theta toward the scalar normalization), "SCALF" (scalar normalization
-with the full bias: "sqrt" with shrinkage 1) and "SQRTS" ("sqrt" with shrinkage theta, 0 or 1). Control "FIXB": SCALF
-with the full bias frozen at its initial value. "DIAG": diagonal tensor, its bias initialized at I / sqrt(dim) as the
+AI mean), and the full modes "LW" ("ledoit_wolf"), "ADA0" ("adaptive"), "ADA" ("adaptive_running"), "SQRT" ("sqrt"),
+"ADAS" ("adaptive_running" with the shrinkage theta toward the scalar normalization) and "SCALF" (scalar normalization
+with the full bias: "adaptive_running" with shrinkage 1). Control "FIXB": SCALF with the full bias frozen at its
+initial value. "DIAG": diagonal tensor, its bias initialized at I / sqrt(dim) as the
 full one (instead of I).
 Per subject: the stratified split 60/20/20 of train_bnci.py (same seeds, hence the same test trials).
 One geometric scale fitted on all training trials, ReEig floor at the 15th percentile of the training spectrum
@@ -17,18 +17,13 @@ stopped after `patience` such epochs, model of best validation score: accuracy, 
 With hp["reestimate"], the model is also evaluated with the running statistics recomputed from all its training
 trials (reestimate). With hp["precise"], the validation score of every epoch (scheduler and model selection) uses
 these recomputed statistics, and "val"/"test" (running statistics) are those of the model so selected. "curve" and
-"curve_loss" hold the validation scores used for the selection. Hyperparameters in HP (tune_bnci_domain.py and protocol_bnci.py tune them).
-Results in results/bnci_domain/<arm>_seed<seed>.json, with the test accuracy of each subject
-(or the error, if training fails).
-
-Usage: python train_bnci_domain.py --data bnci2014_001.npz [--seeds 5] [--epochs 60] [--jobs 2]
+"curve_loss" hold the validation scores used for the selection. Hyperparameters in HP (protocol_bnci.py tunes them
+and runs the arms).
 """
 
-import argparse
 import json
 import os
 import time
-from multiprocessing import Pool
 
 import numpy as np
 import torch
@@ -41,9 +36,6 @@ from yetanotherspdnet.model import SPDnet
 from yetanotherspdnet.nn.batchnorm import BatchNormSPDBase
 
 
-RESULTS = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "results", "bnci_domain"
-)
 FULL = {
     "batchnorm_type": "mean_var_multivariate",
     "batchnorm_mean_type": "affine_invariant",
@@ -76,23 +68,22 @@ BN = {
     "ADA0": FULL | {"batchnorm_tensor_full_mode": "adaptive"},
     "ADA": FULL | {"batchnorm_tensor_full_mode": "adaptive_running"},
     "SQRT": FULL | {"batchnorm_tensor_full_mode": "sqrt"},
-    "SQRTS": FULL | {"batchnorm_tensor_full_mode": "sqrt"},
     "ADAS": FULL | {"batchnorm_tensor_full_mode": "adaptive_running"},
     "SCALF": FULL
-    | {"batchnorm_tensor_full_mode": "sqrt", "batchnorm_tensor_shrinkage": 1.0},
+    | {
+        "batchnorm_tensor_full_mode": "adaptive_running",
+        "batchnorm_tensor_shrinkage": 1.0,
+    },
     "DIAG": FULL | {"batchnorm_tensor_format": "diagonal"},
-    "FIXB": FULL
-    | {"batchnorm_tensor_full_mode": "sqrt", "batchnorm_tensor_shrinkage": 1.0},
 }
-ARMS = tuple(f"pool_{bn}" for bn in BN) + tuple(
-    f"dom_{bn}_{bias}" for bn in BN for bias in ("shared", "domain")
-)
-ADAPTIVE = ("ADA0", "ADA", "SQRT", "SQRTS", "ADAS", "SCALF")  # modes with a batch weight alpha
-SHRUNK = ("SQRTS", "ADAS")  # modes with a shrinkage theta
+BN["FIXB"] = BN["SCALF"]
+ADAPTIVE = ("ADA0", "ADA", "SQRT", "ADAS", "SCALF", "FIXB")  # modes with a batch weight alpha
+SHRUNK = ("ADAS",)  # modes with a shrinkage theta
 HIDDEN = 16
 # lr: Adam, batch: trials per batch, momentum: running statistics, alpha: batch weight of ADAPTIVE,
 # theta: shrinkage of SHRUNK, hidden: size of the BiMap output, select: "acc" or "loss" (validation score)
-# reestimate: also evaluate with the running statistics recomputed after training (see reestimate)
+# reestimate: also evaluate with the statistics recomputed after training (see reestimate),
+# precise: select the model with these recomputed statistics
 HP = {
     "lr": 1e-2,
     "batch": 32,
@@ -169,7 +160,6 @@ def set_statistics(module, Z):
         w, V = torch.linalg.eigh(C)
         module.running_rotation = torch.eye(module.n_features, dtype=S.dtype)
         module.running_whiteTensor = (U @ Vh) @ (V / torch.sqrt(w)) @ V.T
-        module.running_var = torch.trace(C) / module.dim
     else:
         module.running_covTensor = LedoitWolfCovariance.apply(S)
 
@@ -338,25 +328,3 @@ def train(data, arm, seed, hp):
             int(s): float(hits[subjects[test] == s].mean()) for s in np.unique(subjects)
         }
     return out
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data", default="bnci2014_001.npz")
-    parser.add_argument("--seeds", type=int, default=5)
-    parser.add_argument("--jobs", type=int, default=2)
-    parser.add_argument("--epochs", type=int, default=HP["epochs"])
-    parser.add_argument("--arms", nargs="*", default=ARMS)
-    args = parser.parse_args()
-    os.makedirs(RESULTS, exist_ok=True)
-    npz = np.load(args.data)
-    data = (npz["covariances"], npz["labels"], npz["subjects"])
-    hp = HP | {"epochs": args.epochs}
-    jobs = [
-        (data, arm, seed, hp, os.path.join(RESULTS, f"{arm}_seed{seed}.json"))
-        for seed in range(args.seeds)
-        for arm in args.arms
-    ]
-    with Pool(args.jobs) as pool:
-        for path in pool.imap_unordered(run, jobs):
-            print(path, flush=True)
