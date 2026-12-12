@@ -30,7 +30,11 @@ import torch
 from sklearn.model_selection import train_test_split
 from torch import nn
 
-from yetanotherspdnet.functions.covariance import LedoitWolfCovariance, SampleVariance
+from yetanotherspdnet.functions.covariance import (
+    LedoitWolfCovariance,
+    SampleCovariance,
+    SampleVariance,
+)
 from yetanotherspdnet.functions.spd_linalg import sym_kron_coordinates_action
 from yetanotherspdnet.model import SPDnet
 from yetanotherspdnet.nn.batchnorm import BatchNormSPDBase
@@ -80,10 +84,12 @@ BN["FIXB"] = BN["SCALF"]
 ADAPTIVE = ("ADA0", "ADA", "SQRT", "ADAS", "SCALF", "FIXB")  # modes with a batch weight alpha
 SHRUNK = ("ADAS",)  # modes with a shrinkage theta
 HIDDEN = 16
-# lr: Adam, batch: trials per batch, momentum: running statistics, alpha: batch weight of ADAPTIVE,
-# theta: shrinkage of SHRUNK, hidden: size of the BiMap output, select: "acc" or "loss" (validation score)
-# reestimate: also evaluate with the statistics recomputed after training (see reestimate),
-# precise: select the model with these recomputed statistics
+# lr: step of the optimizer optim ("adam" or "sgd"), batch: trials per batch, momentum: running statistics,
+# alpha: batch weight of ADAPTIVE, theta: shrinkage of SHRUNK, hidden: size of the BiMap output,
+# select: "acc" or "loss" (validation score), scale: total variance of the normalized output at initialization
+# (T0 = sqrt(scale / dim) I, multivariate batch norms), reestimate: also evaluate with the statistics recomputed after
+# training (see reestimate), precise: select the model with these recomputed statistics, from all training trials at
+# once (True) or by batches of the training composition ("batches")
 HP = {
     "lr": 1e-2,
     "batch": 32,
@@ -113,7 +119,7 @@ def split(labels, subjects, seed):
     return {name: np.concatenate(part) for name, part in parts.items()}
 
 
-def batches(train, domains, single_domain, size):
+def batches(train, domains, single_domain, size, generator=None):
     """batches of at most size training trials, of a single domain or mixing domains"""
     groups = (
         [train[domains[train] == d] for d in np.unique(domains)]
@@ -122,24 +128,29 @@ def batches(train, domains, single_domain, size):
     )
     out = []
     for group in groups:
-        group = group[torch.randperm(len(group)).numpy()]
+        group = group[torch.randperm(len(group), generator=generator).numpy()]
         out += [
             group[i : i + size]
             for i in range(0, len(group), size)
             if len(group[i : i + size]) >= 2
         ]
-    return [out[i] for i in torch.randperm(len(out)).tolist()]
+    return [out[i] for i in torch.randperm(len(out), generator=generator).tolist()]
 
 
-def set_statistics(module, Z):
+def set_statistics(module, Zs, by_batches=False):
     """
-    Running statistics of a batch norm from all its training inputs Z: the layer's mean; mean_var_scalar: its
-    dispersion at that mean; mean_var_multivariate: the covariance of the Fisher vectors at that mean, the sample
-    variances (diagonal) or the Ledoit-Wolf estimate (full: close to the sample covariance with many trials,
-    invertible with few), stored as the layer stores it. "sqrt" keeps the orthogonal factor Q of its trained whitening
-    matrix: Q C^{-1/2}, so the normalized coordinates stay in the frame the bias and the head were trained in.
-    "ledoit_wolf" keeps its running covariance, the average of the shrunk estimates of its training batches
+    Running statistics of a batch norm from its training inputs, given as the list Zs of its training batches.
+    The layer's mean of all inputs Z; mean_var_scalar: its dispersion at that mean; mean_var_multivariate: the
+    covariance of the Fisher vectors at that mean, the sample variances (diagonal) or the Ledoit-Wolf estimate (full:
+    close to the sample covariance with many trials, invertible with few), stored as the layer stores it.
+    With by_batches (full format), the covariance tensor is instead the average over the batches of the estimate the
+    layer makes in training (Ledoit-Wolf or sample covariance of the Fisher vectors at the batch mean), transported to
+    the mean: the regime of its training batches ("re-estimated by batches of B", M. Gallet's review).
+    "sqrt" keeps the orthogonal factor Q of its trained whitening matrix: Q C^{-1/2}, so the normalized coordinates
+    stay in the frame the bias and the head were trained in. "ledoit_wolf" keeps its running covariance (the average
+    of the shrunk estimates of its training batches), except with by_batches
     """
+    Z = torch.cat(Zs)
     mean = module.mean_fun(Z)
     module.running_mean = mean
     if hasattr(module, "running_std_scalar"):
@@ -149,26 +160,40 @@ def set_statistics(module, Z):
     S = module.fisher_vec_fun(Z, mean)
     if module.tensor_format == "diagonal":
         module.running_covTensor = SampleVariance.apply(S)
+        return
+    if by_batches:
+        var_fun = SampleCovariance.apply if module.is_sqrt else module.var_fun
+        C = torch.stack(
+            [
+                module.transport_tensor_fun(
+                    var_fun(module.fisher_vec_fun(Zb, mean_b)), mean_b, mean
+                )
+                for Zb in Zs
+                for mean_b in [module.mean_fun(Zb)]
+            ]
+        ).mean(0)
     elif module.tensor_full_mode == "ledoit_wolf":
         return
-    elif module.is_sqrt:
+    else:
+        C = LedoitWolfCovariance.apply(S)
+    if module.is_sqrt:
         P, M = module.running_rotation, module.running_whiteTensor
         eye = torch.eye(module.dim, dtype=S.dtype)
         W = sym_kron_coordinates_action(sym_kron_coordinates_action(eye, P.T) @ M.T, P).T
         U, _, Vh = torch.linalg.svd(W)
-        C = LedoitWolfCovariance.apply(S)
         w, V = torch.linalg.eigh(C)
         module.running_rotation = torch.eye(module.n_features, dtype=S.dtype)
         module.running_whiteTensor = (U @ Vh) @ (V / torch.sqrt(w)) @ V.T
     else:
-        module.running_covTensor = LedoitWolfCovariance.apply(S)
+        module.running_covTensor = C
 
 
 @torch.no_grad()
-def reestimate(model, X, domains, train):
+def reestimate(model, X, domains, train, regime=None):
     """
     Running statistics of every batch norm recomputed after training from all its training inputs, without gradient
-    ("precise" statistics, as in M. Gallet's technical review of the batch norm, 2026), see set_statistics
+    ("precise" statistics, as in M. Gallet's technical review of the batch norm, 2026), see set_statistics.
+    regime: None (all inputs at once), or a list of training batches (covariance tensors by batches)
     """
     inputs = {}
     hooks = [
@@ -179,11 +204,12 @@ def reestimate(model, X, domains, train):
         if isinstance(module, BatchNormSPDBase)
     ]
     model.eval()
-    model(X[train], domains[train])
+    for batch in [train] if regime is None else regime:
+        model(X[batch], domains[batch])
     for hook in hooks:
         hook.remove()
-    for module, Z in inputs.items():
-        set_statistics(module, torch.cat(Z))
+    for module, Zs in inputs.items():
+        set_statistics(module, Zs, regime is not None)
 
 
 def run(job):
@@ -242,9 +268,18 @@ def train(data, arm, seed, hp):
         reeig.eps = torch.quantile(
             torch.linalg.eigvalsh(bimap(X[parts["train"]])).flatten(), 0.15
         ).item()
-    optimizer = torch.optim.Adam(
-        [p for p in model.parameters() if p.requires_grad], lr=hp["lr"]
-    )
+    if hp.get("scale", 1) != 1:
+        # total variance of the normalized output at initialization: T0 = sqrt(scale / dim) I
+        scaled = set()  # a bias shared by the domains is scaled once
+        for module in model.modules():
+            if isinstance(module, BatchNormSPDBase) and hasattr(module, "Tensorbias"):
+                original = module.parametrizations.Tensorbias.original
+                if id(original) not in scaled:
+                    scaled.add(id(original))
+                    module.Tensorbias = module.Tensorbias * hp["scale"] ** 0.5
+    optimizer = {"adam": torch.optim.Adam, "sgd": torch.optim.SGD}[
+        hp.get("optim", "adam")
+    ]([p for p in model.parameters() if p.requires_grad], lr=hp["lr"])
     by_loss = hp.get("select", "acc") == "loss"
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min" if by_loss else "max", factor=0.5, patience=10
@@ -269,6 +304,15 @@ def train(data, arm, seed, hp):
         return {k: v.clone() for k, v in model.state_dict().items()}
 
     precise = hp.get("precise", False)
+    # batches of the re-estimation by batches, of the same composition as the training batches
+    regime = (
+        batches(
+            parts["train"], domain_ids, kind == "dom", hp["batch"],
+            torch.Generator().manual_seed(seed),
+        )
+        if precise == "batches"
+        else None
+    )
     best, curve, curve_loss, epoch_seconds, running = (-np.inf, None, 0, None), [], [], [], []
     for epoch in range(hp["epochs"]):
         if epoch - best[2] > hp["patience"]:
@@ -287,7 +331,7 @@ def train(data, arm, seed, hp):
         state, state_precise = snapshot(), None
         if precise:
             # the validation score with the statistics recomputed from the training trials
-            reestimate(model, X, domains, parts["train"])
+            reestimate(model, X, domains, parts["train"], regime)
             score, acc_val, loss_val = validation()
             state_precise = snapshot()
             model.load_state_dict(state)
@@ -327,4 +371,8 @@ def train(data, arm, seed, hp):
         out["test_subject_reestimated"] = {
             int(s): float(hits[subjects[test] == s].mean()) for s in np.unique(subjects)
         }
+    if regime is not None:
+        # the same model, statistics recomputed from all training trials at once
+        reestimate(model, X, domains, parts["train"])
+        out["test_at_once"] = float(correct(test).mean())
     return out
