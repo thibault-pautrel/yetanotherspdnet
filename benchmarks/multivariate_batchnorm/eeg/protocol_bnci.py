@@ -22,6 +22,7 @@ A choice on the edge of its grid adds the next value (bounds in GRIDS) and the s
 Results in results/bnci_mbn/<arm>_lr<lr>[_a<alpha>][_t<theta>]_seed<seed>.json.
 
 Usage: python protocol_bnci.py --data bnci2014_001.npz [--jobs 2] [--scopes dom pool] [--bns ADA SQRT ...]
+       [--hidden 8 --results bnci_mbn_q8]
 """
 
 import argparse
@@ -136,7 +137,12 @@ if __name__ == "__main__":
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--scopes", nargs="*", default=list(SCOPES))
     parser.add_argument("--bns", nargs="*", default=BNS)
+    parser.add_argument("--hidden", type=int, help="size of the BiMap output, default HIDDEN")
+    parser.add_argument("--results", default="bnci_mbn", help="directory of the results, in results/")
     args = parser.parse_args()
+    RESULTS = os.path.join(os.path.dirname(RESULTS), args.results)
+    if args.hidden:
+        PROTOCOL["hidden"] = args.hidden
     os.makedirs(RESULTS, exist_ok=True)
     npz = np.load(args.data)
     data = (npz["covariances"], npz["labels"], npz["subjects"])

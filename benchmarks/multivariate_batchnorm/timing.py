@@ -3,9 +3,9 @@ CPU time of the full variants, for K - 1 < d: one training step of the layer (fo
 parallel transport), one inference forward of the layer, and the normalization matrix alone
 (eigendecomposition of the d x d training estimate, or rank-K update for SQRT).
 The variants of a configuration are timed in turn, call by call, so that a drift of the machine affects them
-alike. Median over repetitions, in ms, saved to results/timing.json.
+alike. Median over repetitions, in ms, saved to results/timing.json (or --out).
 
-Usage: python timing.py [--threads 1] [--repeats 40]
+Usage: python timing.py [--threads 1] [--repeats 40] [--ps 48 64 --ks 32 256 --out timing_large.json]
 """
 
 import argparse
@@ -109,13 +109,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=40)
+    parser.add_argument("--ps", type=int, nargs="*", default=PS)
+    parser.add_argument("--ks", type=int, nargs="*", default=KS)
+    parser.add_argument("--out", default="timing.json")
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
     out = []
     for dname, dtype in DTYPES.items():
-        for p in PS:
+        for p in args.ps:
             d = p * (p + 1) // 2
-            for K in (K for K in KS if d > K - 1):
+            for K in (K for K in args.ks if d > K - 1):
                 funs = {}
                 for name, mode in MODES.items():
                     funs[f"layer|{name}"] = layer_step(mode, p, K, dtype)
@@ -127,5 +130,5 @@ if __name__ == "__main__":
                 )
                 out.append(row)
                 print(row, flush=True)
-    with open(os.path.join(RESULTS, "timing.json"), "w") as f:
+    with open(os.path.join(RESULTS, args.out), "w") as f:
         json.dump(out, f, indent=1)

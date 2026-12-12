@@ -24,6 +24,7 @@ and runs the arms).
 import json
 import os
 import time
+import types
 
 import numpy as np
 import torch
@@ -35,7 +36,7 @@ from yetanotherspdnet.functions.covariance import (
     SampleCovariance,
     SampleVariance,
 )
-from yetanotherspdnet.functions.spd_linalg import sym_kron_coordinates_action
+from yetanotherspdnet.functions.spd_linalg import PowmSPD, sym_kron_coordinates_action
 from yetanotherspdnet.model import SPDnet
 from yetanotherspdnet.nn.batchnorm import BatchNormSPDBase
 
@@ -81,8 +82,13 @@ BN = {
     "DIAG": FULL | {"batchnorm_tensor_format": "diagonal"},
 }
 BN["FIXB"] = BN["SCALF"]
-ADAPTIVE = ("ADA0", "ADA", "SQRT", "ADAS", "SCALF", "FIXB")  # modes with a batch weight alpha
-SHRUNK = ("ADAS",)  # modes with a shrinkage theta
+# POW: "adaptive_running" with the normalization C^(-(1 - theta) / 2), rescaled to total variance d (see power_norm):
+# the whitening (theta = 0, ADA) to the scalar normalization (theta = 1, SCALF) along powers of C.
+# SQRTR: "sqrt" with its whitening matrix realigned on the symmetric C^(-1/2) after each step (see realign)
+BN["POW"] = BN["ADA"]
+BN["SQRTR"] = BN["SQRT"]
+ADAPTIVE = ("ADA0", "ADA", "SQRT", "ADAS", "SCALF", "FIXB", "POW", "SQRTR")  # modes with a batch weight alpha
+SHRUNK = ("ADAS", "POW")  # modes with a shrinkage theta
 HIDDEN = 16
 # lr: step of the optimizer optim ("adam" or "sgd"), batch: trials per batch, momentum: running statistics,
 # alpha: batch weight of ADAPTIVE, theta: shrinkage of SHRUNK, hidden: size of the BiMap output,
@@ -135,6 +141,30 @@ def batches(train, domains, single_domain, size, generator=None):
             if len(group[i : i + size]) >= 2
         ]
     return [out[i] for i in torch.randperm(len(out), generator=generator).tolist()]
+
+
+def power_norm(theta):
+    """
+    Normalization of the Fisher vectors by C^(-(1 - theta) / 2) / sqrt(mean of the eigenvalues of C^theta):
+    total variance d, as the whitening (theta = 0) and the scalar normalization (theta = 1)
+    """
+
+    def norm(module, data, CovTensor):
+        # PowmSPD: backward stable with repeated eigenvalues
+        power = torch.tensor(theta, dtype=CovTensor.dtype)
+        scale = torch.trace(PowmSPD.apply(CovTensor, power)) / module.dim
+        return data @ PowmSPD.apply(CovTensor, (power - 1) / 2).T / torch.sqrt(scale)
+
+    return norm
+
+
+@torch.no_grad()
+def realign(model):
+    """Whitening matrices M = R S of the "sqrt" batch norms replaced by their symmetric factor S = (M^T M)^(1/2)"""
+    for module in model.modules():
+        if getattr(module, "is_sqrt", False):
+            w, V = torch.linalg.eigh(module.running_whiteTensor.T @ module.running_whiteTensor)
+            module.running_whiteTensor = (V * torch.sqrt(w.clamp(min=0))) @ V.T
 
 
 def set_statistics(module, Zs, by_batches=False):
@@ -240,7 +270,7 @@ def train(data, arm, seed, hp):
     options = {"batchnorm_momentum": hp["momentum"]}
     if bn in ADAPTIVE:
         options["batchnorm_tensor_adaptive_momentum"] = hp["alpha"]
-    if bn in SHRUNK:
+    if bn in SHRUNK and bn != "POW":
         options["batchnorm_tensor_shrinkage"] = hp["theta"]
     if kind == "dom":
         options["batchnorm_n_domains"] = len(np.unique(subjects))
@@ -259,6 +289,10 @@ def train(data, arm, seed, hp):
                 module.Tensorbias = torch.full(
                     (module.dim,), module.dim**-0.5, dtype=torch.float64
                 )
+    if bn == "POW":
+        for module in model.modules():
+            if getattr(module, "tensor_full_mode", None) == "adaptive_running":
+                module.tensor_norm_fun = types.MethodType(power_norm(hp["theta"]), module)
     if bn == "FIXB":
         for name, p in model.named_parameters():
             if "Tensorbias" in name:
@@ -325,6 +359,8 @@ def train(data, arm, seed, hp):
             optimizer.zero_grad()
             loss_fun(model(X[batch], domains[batch]), y[batch]).backward()
             optimizer.step()
+            if bn == "SQRTR":
+                realign(model)
         epoch_seconds.append(time.perf_counter() - start)
         score, acc_val, loss_val = validation()
         running.append((acc_val, loss_val))
