@@ -87,6 +87,8 @@ BN["FIXB"] = BN["SCALF"]
 # SQRTR: "sqrt" with its whitening matrix realigned on the symmetric C^(-1/2) after each step (see realign)
 BN["POW"] = BN["ADA"]
 BN["SQRTR"] = BN["SQRT"]
+# KLIN: control of the bias T, Kobler's batch norm followed by a free linear map per domain on the vectorized output
+BN["KLIN"] = BN["kobler"]
 ADAPTIVE = ("ADA0", "ADA", "SQRT", "ADAS", "SCALF", "FIXB", "POW", "SQRTR")  # modes with a batch weight alpha
 SHRUNK = ("ADAS", "POW")  # modes with a shrinkage theta
 HIDDEN = 16
@@ -95,7 +97,8 @@ HIDDEN = 16
 # select: "acc" or "loss" (validation score), scale: total variance of the normalized output at initialization
 # (T0 = sqrt(scale / dim) I, multivariate batch norms), reestimate: also evaluate with the statistics recomputed after
 # training (see reestimate), precise: select the model with these recomputed statistics, from all training trials at
-# once (True) or by batches of the training composition ("batches")
+# once (True) or by batches of the training composition ("batches"), split: "session" (see split_sessions, data with
+# sessions), realign_every: steps between the realignments of SQRTR
 HP = {
     "lr": 1e-2,
     "batch": 32,
@@ -123,6 +126,32 @@ def split(labels, subjects, seed):
         for name, part in zip(parts, (train, val, test)):
             parts[name].append(part)
     return {name: np.concatenate(part) for name, part in parts.items()}
+
+
+def split_sessions(labels, subjects, sessions, seed):
+    """per subject, train and validation (80 / 20) in the first session, test: the second session"""
+    first = sessions == np.unique(sessions)[0]
+    parts = {"train": [], "val": []}
+    for s in np.unique(subjects):
+        idx = np.flatnonzero((subjects == s) & first)
+        train, val = train_test_split(idx, test_size=0.2, stratify=labels[idx], random_state=seed)
+        parts["train"].append(train)
+        parts["val"].append(val)
+    return {name: np.concatenate(part) for name, part in parts.items()} | {"test": np.flatnonzero(~first)}
+
+
+class DomainLinear(torch.nn.Module):
+    """vectorization followed by a linear map per domain (identity at initialization), for KLIN"""
+
+    def __init__(self, vectorization, n_domains, dim):
+        super().__init__()
+        self.vectorization = vectorization
+        eye = torch.eye(dim, dtype=torch.float64)
+        self.maps = torch.nn.Parameter(eye.repeat(n_domains, 1, 1))
+        self.domains = None
+
+    def forward(self, X):
+        return torch.einsum("nij,nj->ni", self.maps[self.domains], self.vectorization(X))
 
 
 def batches(train, domains, single_domain, size, generator=None):
@@ -258,8 +287,13 @@ def run(job):
 def train(data, arm, seed, hp):
     torch.set_num_threads(1)
     torch.manual_seed(seed)
-    covs, labels, subjects = data
-    parts = split(labels, subjects, seed)
+    covs, labels, subjects = data[:3]
+    # data[3]: sessions, with hp["split"] = "session" (see split_sessions)
+    parts = (
+        split_sessions(labels, subjects, data[3], seed)
+        if hp.get("split") == "session"
+        else split(labels, subjects, seed)
+    )
     scale = np.exp(-np.mean(np.log(np.linalg.eigvalsh(covs[parts["train"]]))))
     X = torch.from_numpy(covs * scale)
     y = torch.from_numpy(labels).long()
@@ -283,6 +317,14 @@ def train(data, arm, seed, hp):
         **({"batchnorm": True} | BN[bn]),
         **options,
     )
+    if bn == "KLIN":
+        q = hp.get("hidden", HIDDEN)
+        model.vectorization = DomainLinear(
+            model.vectorization, len(np.unique(subjects)), q * (q + 1) // 2
+        )
+        model.register_forward_pre_hook(
+            lambda m, args: setattr(m.vectorization, "domains", args[1])
+        )
     if bn == "DIAG":
         for module in model.modules():
             if getattr(module, "tensor_format", None) == "diagonal":
@@ -337,6 +379,7 @@ def train(data, arm, seed, hp):
     def snapshot():
         return {k: v.clone() for k, v in model.state_dict().items()}
 
+    steps = 0
     precise = hp.get("precise", False)
     # batches of the re-estimation by batches, of the same composition as the training batches
     regime = (
@@ -359,7 +402,8 @@ def train(data, arm, seed, hp):
             optimizer.zero_grad()
             loss_fun(model(X[batch], domains[batch]), y[batch]).backward()
             optimizer.step()
-            if bn == "SQRTR":
+            steps += 1
+            if bn == "SQRTR" and steps % hp.get("realign_every", 1) == 0:
                 realign(model)
         epoch_seconds.append(time.perf_counter() - start)
         score, acc_val, loss_val = validation()
@@ -407,6 +451,11 @@ def train(data, arm, seed, hp):
         out["test_subject_reestimated"] = {
             int(s): float(hits[subjects[test] == s].mean()) for s in np.unique(subjects)
         }
+    if hp.get("split") == "session":
+        # the same model, statistics recomputed from the (unlabeled) test trials: adaptation to the new session
+        reestimate(model, X, domains, test)
+        out["test_adapted"] = float(correct(test).mean())
+        model.load_state_dict(best[3] if precise else best[1])
     if regime is not None:
         # the same model, statistics recomputed from all training trials at once
         reestimate(model, X, domains, parts["train"])
