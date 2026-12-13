@@ -98,7 +98,8 @@ HIDDEN = 16
 # (T0 = sqrt(scale / dim) I, multivariate batch norms), reestimate: also evaluate with the statistics recomputed after
 # training (see reestimate), precise: select the model with these recomputed statistics, from all training trials at
 # once (True) or by batches of the training composition ("batches"), split: "session" (see split_sessions, data with
-# sessions), realign_every: steps between the realignments of SQRTR
+# sessions), or "subject" (see split_subjects, test subject hp["test_subject"]), realign_every: steps between the
+# realignments of SQRTR
 HP = {
     "lr": 1e-2,
     "batch": 32,
@@ -138,6 +139,18 @@ def split_sessions(labels, subjects, sessions, seed):
         parts["train"].append(train)
         parts["val"].append(val)
     return {name: np.concatenate(part) for name, part in parts.items()} | {"test": np.flatnonzero(~first)}
+
+
+def split_subjects(labels, subjects, test_subject, seed):
+    """test: all trials of test_subject, train and validation (80 / 20, per subject) from the other subjects"""
+    parts = {"train": [], "val": []}
+    for s in np.unique(subjects[subjects != test_subject]):
+        idx = np.flatnonzero(subjects == s)
+        train, val = train_test_split(idx, test_size=0.2, stratify=labels[idx], random_state=seed)
+        parts["train"].append(train)
+        parts["val"].append(val)
+    test = np.flatnonzero(subjects == test_subject)
+    return {name: np.concatenate(part) for name, part in parts.items()} | {"test": test}
 
 
 class DomainLinear(torch.nn.Module):
@@ -289,11 +302,12 @@ def train(data, arm, seed, hp):
     torch.manual_seed(seed)
     covs, labels, subjects = data[:3]
     # data[3]: sessions, with hp["split"] = "session" (see split_sessions)
-    parts = (
-        split_sessions(labels, subjects, data[3], seed)
-        if hp.get("split") == "session"
-        else split(labels, subjects, seed)
-    )
+    if hp.get("split") == "session":
+        parts = split_sessions(labels, subjects, data[3], seed)
+    elif hp.get("split") == "subject":
+        parts = split_subjects(labels, subjects, hp["test_subject"], seed)
+    else:
+        parts = split(labels, subjects, seed)
     scale = np.exp(-np.mean(np.log(np.linalg.eigvalsh(covs[parts["train"]]))))
     X = torch.from_numpy(covs * scale)
     y = torch.from_numpy(labels).long()
@@ -317,6 +331,13 @@ def train(data, arm, seed, hp):
         **({"batchnorm": True} | BN[bn]),
         **options,
     )
+    # a test subject unseen in training has no statistics of its own: accepted by the domain batch norm, but only
+    # "test_adapted" (statistics re-estimated on its trials) is meaningful
+    unseen = kind == "dom" and hp.get("split") == "subject"
+    if unseen:
+        for module in model.modules():
+            if hasattr(module, "domains_seen"):
+                module.domains_seen[:] = True
     if bn == "KLIN":
         q = hp.get("hidden", HIDDEN)
         model.vectorization = DomainLinear(
@@ -451,10 +472,13 @@ def train(data, arm, seed, hp):
         out["test_subject_reestimated"] = {
             int(s): float(hits[subjects[test] == s].mean()) for s in np.unique(subjects)
         }
-    if hp.get("split") == "session":
-        # the same model, statistics recomputed from the (unlabeled) test trials: adaptation to the new session
+    if hp.get("split") in ("session", "subject"):
+        # the same model, statistics recomputed from the (unlabeled) test trials: adaptation to the new session or
+        # subject
         reestimate(model, X, domains, test)
         out["test_adapted"] = float(correct(test).mean())
+        if unseen:
+            out["test"] = out["test_reestimated"] = None
         model.load_state_dict(best[3] if precise else best[1])
     if regime is not None:
         # the same model, statistics recomputed from all training trials at once

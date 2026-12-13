@@ -4,7 +4,8 @@ Third round, with the settings selected by protocol_bnci.py (no new tuning), one
   session or re-estimated from the (unlabeled) trials of the test session ("test_adapted");
 - regime: synthetic data sets of make_synthetic_domains.py, varying the nuisance nu, the trials per class and domain,
   and the size n of the matrices (BiMap n -> n), for SCALF, ADA and KLIN;
-- realign: SQRTR realigned every k steps, on BNCI (q = 16) and on the synthetic data set.
+- realign: SQRTR realigned every k steps, on BNCI (q = 16) and on the synthetic data set;
+- loso: BNCI, leave one subject out, statistics of the test subject re-estimated from its unlabeled trials.
 Results in results/round3/<experiment>/.
 
 Usage: python round3.py [--jobs 2] [--experiments session regime realign]
@@ -31,6 +32,7 @@ REGIME_CELLS = [dict(nu=nu) for nu in (0.0, 3.0, 10.0, 30.0)] + [
 ]
 REGIME_SEEDS = (0, 1, 2)
 REALIGN_EVERY = (10, 100)
+LOSO_BNS = ("meanonly", "kobler", "DIAG", "LW", "ADA", "SQRTR", "SCALF")
 
 
 def selected(arm, results, hidden):
@@ -90,6 +92,21 @@ def realign_jobs(bnci):
     return jobs
 
 
+def loso_jobs(bnci):
+    """
+    leave one subject out: statistics per subject and shared bias ("dom_<bn>_shared"), or one batch norm ("pool_<bn>"),
+    settings of "pool_<bn>" (of "pool_SQRT" for SQRTR); test statistics re-estimated on the test subject or not
+    """
+    data = (bnci["covariances"], bnci["labels"], bnci["subjects"])
+    jobs = []
+    for bn in LOSO_BNS:
+        hp = selected(f"pool_{bn.replace('SQRTR', 'SQRT')}", "bnci_mbn", 16) | {"split": "subject"}
+        for arm in (f"dom_{bn}_shared", f"pool_{bn}"):
+            for s in np.unique(bnci["subjects"]):
+                jobs.append((data, arm, int(s), hp | {"test_subject": int(s)}, path("loso", f"{arm}_s{s}", 0)))
+    return jobs
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", default="bnci2014_001.npz")
@@ -97,7 +114,12 @@ if __name__ == "__main__":
     parser.add_argument("--experiments", nargs="*", default=["session", "regime", "realign"])
     args = parser.parse_args()
     bnci = np.load(args.data)
-    builders = {"session": lambda: session_jobs(bnci), "regime": regime_jobs, "realign": lambda: realign_jobs(bnci)}
+    builders = {
+        "session": lambda: session_jobs(bnci),
+        "regime": regime_jobs,
+        "realign": lambda: realign_jobs(bnci),
+        "loso": lambda: loso_jobs(bnci),
+    }
     for experiment in args.experiments:
         jobs = [j for j in builders[experiment]() if not os.path.exists(j[-1])]
         print(f"{experiment}: {len(jobs)} runs", flush=True)
