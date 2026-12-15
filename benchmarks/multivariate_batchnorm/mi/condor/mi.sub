@@ -1,0 +1,18 @@
+# Template of condor/submit.sh, which adds the macros (code, dir, dataset, study, memory) and the queue line:
+# one run per line of $(dir)/runs.txt, written by condor/dag_step.sh.
+universe                = vanilla
+executable              = $(code)/condor/run.sh
+arguments               = $(dir) $(dataset) $(study) $(run)
+transfer_executable     = false
+should_transfer_files   = NO
+getenv                  = False
+request_cpus            = 1
+request_memory          = $(memory)
+request_disk            = 100MB
+# A held job starts again after 5 minutes. It is removed after 5 starts only: DAGMan then removes the other jobs of the
+# stage, which are done again at the next one
+periodic_release        = (NumJobStarts < 5) && ((time() - EnteredCurrentStatus) > 300)
+periodic_remove         = (JobStatus == 5) && (NumJobStarts >= 5)
+output                  = $(dir)/logs/$(Cluster).$(Process).out
+error                   = $(dir)/logs/$(Cluster).$(Process).err
+log                     = $(dir)/logs/$(Cluster).log

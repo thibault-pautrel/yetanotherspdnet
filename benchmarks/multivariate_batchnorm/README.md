@@ -49,3 +49,7 @@ python protocol_bnci.py --jobs 2 --scopes dom
 python protocol_bnci.py --jobs 2 --scopes pool
 python summarize_bnci_mbn.py
 ```
+
+## Motor-imagery EEG, tuned comparison on HTCondor (in `mi/`)
+
+New subjects of BNCI2014_001 and PhysionetMI, AI and SKL, with the Wasserstein batch norm as a baseline: see `mi/README.md`.
