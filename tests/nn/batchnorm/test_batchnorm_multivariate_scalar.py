@@ -215,13 +215,15 @@ def test_default_bias_init():
     assert_close(diagonal.Tensorbias, torch.ones(DIM, dtype=torch.float64))
 
 
-@pytest.mark.parametrize("mean_type", ["affine_invariant", SKL])
-def test_diagonal_ledoit_wolf(mean_type, generator):
+@pytest.mark.parametrize("mean", MEANS)
+def test_diagonal_ledoit_wolf(mean, generator):
     """The variances are the diagonal of the Ledoit-Wolf covariance, between the ones of the batch and their mean"""
     X = batch(generator, n_samples=16)
     variances = []
     for mode in ("sample", "ledoit_wolf"):
-        layer = make_layer(mean_type, tensor_format="diagonal", tensor_diagonal_mode=mode, momentum=1.0)
+        layer = make_layer(
+            mean, tensor_format="diagonal", tensor_diagonal_mode=mode, momentum=1.0
+        )
         layer(X)
         variances.append(layer.running_covTensor)
     sample, shrunk = variances
