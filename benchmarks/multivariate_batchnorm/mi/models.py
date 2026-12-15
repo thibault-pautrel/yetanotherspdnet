@@ -11,7 +11,7 @@ An arm names the batch norm of each block, <kind>-<geometry>[-<option>...], the 
     LW     full covariance, Ledoit-Wolf estimate of the batch, full bias
     ADA    full covariance, running covariance mixed with the batch one, full bias
     SQRT   covariance of ADA, whitening matrix updated at rank K without d x d eigendecomposition, full bias
-    SQRTR  SQRT, whitening matrix made symmetric again every REALIGN_EVERY steps
+    SQRTR  SQRT, whitening matrix made symmetric again every REALIGN_EVERY batches
     SCALF  scalar variance, full bias
 - geometry: AI, or SKL (symmetrized Kullback-Leibler)
 - options
@@ -86,6 +86,8 @@ def make_batchnorm(kind, geometry, options, n, hp):
         common["tensor_adaptive_momentum"] = hp["alpha"]
     if kind == "DIAG" and "raw" not in options:
         common["tensor_diagonal_mode"] = "ledoit_wolf"
+    if kind == "SQRTR":
+        common["tensor_realign_every"] = REALIGN_EVERY
     if "kron" in options:
         common["tensor_bias_format"] = "kronecker"
     if "dim" in options:
@@ -110,7 +112,6 @@ class Net(nn.Module):
             if n_domains is not None:
                 batchnorm = BatchNormSPDDomain(batchnorm, n_domains, bias_mode="shared")
             self.batchnorms.append(batchnorm)
-        self.realigned = [kind == "SQRTR" for kind, *_ in specs]
         self.after_reeig = any("after" in options for *_, options in specs)
         self.logeig = LogEig()
         self.linear = nn.Linear(sizes[-1] * (sizes[-1] + 1) // 2, n_classes, dtype=torch.float64)
@@ -153,12 +154,5 @@ def warm_up(layer, hp):
         return
     layer.n_batches = getattr(layer, "n_batches", 0) + 1
     layer.momentum = max(hp["beta"], 1 / layer.n_batches)
-    if hasattr(layer, "tensor_momentum"):
-        layer.tensor_momentum = max(hp["beta_tensor"] or hp["beta"], 1 / layer.n_batches)
-
-
-@torch.no_grad()
-def realign(layer):
-    """SQRTR: the whitening matrix M = R S is replaced by its symmetric factor S = (M^T M)^(1/2)"""
-    w, V = torch.linalg.eigh(layer.running_whiteTensor.T @ layer.running_whiteTensor)
-    layer.running_whiteTensor = (V * torch.sqrt(w.clamp(min=0))) @ V.T
+    if getattr(layer, "tensor_momentum", None) is not None:
+        layer.tensor_momentum = max(hp["beta_tensor"], 1 / layer.n_batches)

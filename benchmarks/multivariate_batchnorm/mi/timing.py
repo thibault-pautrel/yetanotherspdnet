@@ -13,7 +13,7 @@ import time
 
 import numpy as np
 import torch
-from models import REALIGN_EVERY, Net, realign
+from models import REALIGN_EVERY, Net
 from study import STUDIES
 from train import HP
 
@@ -25,14 +25,12 @@ def seconds_per_step(arm, n_channels, size, batch, device, steps):
     model = Net(arm, n_channels, 4, HP | {"sizes": [size]}).to(device)
     optimizer = torch.optim.SGD(model.parameters(), lr=1e-3, momentum=0.9)
     times = []
-    for step in range(10 + steps):
+    for _ in range(10 + steps):
         start = time.perf_counter()
         optimizer.zero_grad()
         loss = torch.nn.functional.cross_entropy(model(X, None), y)
         loss.backward()
         optimizer.step()
-        if model.realigned[0] and step % REALIGN_EVERY == 0:
-            realign(model.batchnorms[0])
         loss.item()
         if device != "cpu":
             torch.cuda.synchronize()

@@ -28,9 +28,11 @@ import time
 import data
 import numpy as np
 import torch
-from bn_statistics import common_rotation, reestimate, start_from
-from models import REALIGN_EVERY, Net, realign, warm_up
+from bn_statistics import reestimate
+from models import Net, warm_up
 from spdnet_datasets.core.normalize import geometric_scale
+
+from yetanotherspdnet.nn.batchnorm_statistics import common_rotation, start_from
 
 
 HP = {
@@ -88,9 +90,9 @@ def fit(model, X, y, domains, parts, scope, hp, generator):
     while step < steps:
         epoch = []
         for batch in batches[: steps - step]:
-            layers = [(block, layer) for block in blocks for layer in model.layers(block, ids[batch[0]])]
-            for _, layer in layers:
-                warm_up(layer, hp)
+            for block in blocks:
+                for layer in model.layers(block, ids[batch[0]]):
+                    warm_up(layer, hp)
             optimizer.zero_grad()
             loss = torch.nn.functional.cross_entropy(model(X[batch], domains[batch]), y[batch])
             loss.backward()
@@ -98,10 +100,6 @@ def fit(model, X, y, domains, parts, scope, hp, generator):
             if scheduler is not None:
                 scheduler.step()
             step += 1
-            if step % REALIGN_EVERY == 0:
-                for block, layer in layers:
-                    if model.realigned[block]:
-                        realign(layer)
             epoch.append(loss.item())
             if not math.isfinite(epoch[-1]):
                 raise FloatingPointError(f"training loss {epoch[-1]} at step {step}")

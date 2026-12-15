@@ -1,8 +1,7 @@
 import copy
 import math
-from functools import partial
-
 from abc import ABC, abstractmethod
+from functools import partial
 from typing import Any
 
 import torch
@@ -1405,6 +1404,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         tensor_bias_format: str | None = None,
         tensor_bias_init: float | None = None,
         tensor_momentum: float | None = None,
+        tensor_realign_every: int | None = None,
         tensor_scalar_mode: str = "unit",
         tensor_diagonal_mode: str = "sample",
         device: torch.device = torch.device("cpu"),
@@ -1533,6 +1533,10 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             Momentum for the running covariance tensor (or scalar variance) update.
             Default is None: momentum
 
+        tensor_realign_every : int, optional
+            "sqrt" mode: number of batches between two realignments of the whitening matrix, which becomes
+            symmetric again, as the one of "adaptive_running". Default is None: never
+
         tensor_scalar_mode : str, optional
             Scalar variance of tensor_format="scalar" for the mean "geometric_arithmetic_harmonic".
             "unit" and "dim": solution of the dispersion equation of the divergence, such that the Fisher
@@ -1555,10 +1559,14 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         """
         self.dim = n_features * (n_features + 1) // 2
 
-        self._check_choice("tensor_format", tensor_format, ("diagonal", "full", "scalar"))
+        self._check_choice(
+            "tensor_format", tensor_format, ("diagonal", "full", "scalar")
+        )
         self.tensor_format = tensor_format
         if tensor_format == "scalar" and mean_type in ("arithmetic", "harmonic"):
-            raise ValueError(f"tensor_format='scalar' is not available with {mean_type}")
+            raise ValueError(
+                f"tensor_format='scalar' is not available with {mean_type}"
+            )
         if tensor_bias_format is None:
             tensor_bias_format = "full" if tensor_format == "scalar" else tensor_format
         self._check_choice(
@@ -1571,10 +1579,14 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             tensor_bias_init = 1.0 if tensor_format == "diagonal" else self.dim**-0.5
         assert tensor_bias_init > 0, "tensor_bias_init must be positive"
         self.tensor_bias_init = tensor_bias_init
-        self.tensor_momentum = momentum if tensor_momentum is None else tensor_momentum
-        self._check_choice("tensor_scalar_mode", tensor_scalar_mode, ("unit", "dim", "trace"))
+        self.tensor_momentum = tensor_momentum
+        self._check_choice(
+            "tensor_scalar_mode", tensor_scalar_mode, ("unit", "dim", "trace")
+        )
         self.tensor_scalar_mode = tensor_scalar_mode
-        self._check_choice("tensor_diagonal_mode", tensor_diagonal_mode, ("sample", "ledoit_wolf"))
+        self._check_choice(
+            "tensor_diagonal_mode", tensor_diagonal_mode, ("sample", "ledoit_wolf")
+        )
         self.tensor_diagonal_mode = tensor_diagonal_mode
         full_modes = ["ledoit_wolf", "adaptive", "adaptive_running", "sqrt"]
         assert tensor_full_mode in full_modes, (
@@ -1582,12 +1594,20 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         )
         self.tensor_full_mode = tensor_full_mode
         self.is_sqrt = tensor_format == "full" and tensor_full_mode == "sqrt"
+        assert tensor_realign_every is None or (
+            self.is_sqrt and tensor_realign_every > 0
+        ), (
+            'tensor_realign_every is a positive number of batches, for tensor_full_mode="sqrt"'
+        )
+        self.tensor_realign_every = tensor_realign_every
         # "sqrt": a batch weight 1 would leave nothing to update (division by 0)
         assert 0 < tensor_adaptive_momentum <= 1 and (
             not self.is_sqrt or tensor_adaptive_momentum < 1
         ), "expected tensor_adaptive_momentum in (0, 1], and < 1 in sqrt mode"
         self.tensor_adaptive_momentum = tensor_adaptive_momentum
-        assert tensor_shrinkage == 0.0 or (tensor_format == "full" and not self.is_sqrt), (
+        assert tensor_shrinkage == 0.0 or (
+            tensor_format == "full" and not self.is_sqrt
+        ), (
             "tensor_shrinkage is only available with tensor_format='full', except in sqrt mode"
         )
         assert 0 <= tensor_shrinkage <= 1, "tensor_shrinkage must be in [0, 1]"
@@ -1813,7 +1833,9 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             self.tensor_parametrization = ElementwiseSoftPlusParametrization()
         elif self.tensor_bias_format == "kronecker":
             # vech(Z) -> vech(A Z A) with A = sqrt(tensor_bias_init) I
-            bias = math.sqrt(self.tensor_bias_init) * torch.eye(self.n_features, **options)
+            bias = math.sqrt(self.tensor_bias_init) * torch.eye(
+                self.n_features, **options
+            )
             self.tensor_parametrization = SPDParametrization(
                 self.n_features, mapping="softplus"
             )
@@ -1838,10 +1860,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             self.tensor_norm_fun = (
                 self._tensor_norm_white if self.is_sqrt else self._tensor_norm_full
             )
-        if (
-            self.tensor_format == "diagonal"
-            or self.norm_and_bias_mode == "whitening"
-        ):
+        if self.tensor_format == "diagonal" or self.norm_and_bias_mode == "whitening":
             self.coordinates_transport_fun = _transport_fun_identity
         elif self.norm_and_bias_mode == "parallel_transport":
             self.coordinates_transport_fun = self._TRANSPORT_COORDINATES_FUNS[
@@ -1978,14 +1997,17 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             SPD mean and covariance tensor of the batch of data
             (Fisher vectors of shape (n_samples, dim) in "sqrt" mode)
         """
-        step_mean, step = self.momentum, self.tensor_momentum
+        # None: the current value of momentum, which can change after the initialization
+        step_mean = self.momentum
+        tensor_momentum = (
+            self.momentum if self.tensor_momentum is None else self.tensor_momentum
+        )
+        step = tensor_momentum
         if self.tensor_format != "diagonal":
             # warm-up, see _init_running_full
             n_batches = self.num_batches_tracked.item() + 1
             step_mean = max(self.momentum, 1 / n_batches)
-            step = max(
-                self.tensor_momentum, 1 / (n_batches + self.prior_batches.item())
-            )
+            step = max(tensor_momentum, 1 / (n_batches + self.prior_batches.item()))
             self.num_batches_tracked += 1
         # detach: with step 1, the geometric_arithmetic_harmonic curve returns
         # the batch mean itself, with its graph
@@ -1997,6 +2019,11 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         if self.is_sqrt:
             # update at the batch mean, in the reference frame of running_whiteTensor,
             # then transport to the new running mean, which only changes running_rotation
+            if step >= 1:
+                raise ValueError(
+                    "the sqrt mode needs a step below 1, as a batch covariance can be singular. "
+                    "To re-estimate the statistics, see nn.batchnorm_statistics.reestimate"
+                )
             P = parameters[1][0]
             data_fisher_vec_ref = sym_kron_coordinates_action(parameters_batch[1], P.T)
             self.running_whiteTensor = _rank_k_whitening_update(
@@ -2006,6 +2033,17 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             # orthogonal polar factor, against the accumulation of rounding errors
             U, _, Vh = torch.linalg.svd(R)
             self.running_rotation = U @ Vh
+            if (
+                self.tensor_realign_every is not None
+                and self.num_batches_tracked % self.tensor_realign_every == 0
+            ):
+                # M = R S is replaced by S = (M^T M)^{1/2}, without changing the covariance
+                eigvals, eigvecs = torch.linalg.eigh(
+                    self.running_whiteTensor.T @ self.running_whiteTensor
+                )
+                self.running_whiteTensor = (
+                    eigvecs * torch.sqrt(eigvals.clamp(min=0))
+                ) @ eigvecs.T
         else:
             self.running_covTensor = (1 - step) * self.transport_tensor_fun(
                 self.running_covTensor, self.running_mean, new_running_mean
@@ -2131,7 +2169,7 @@ class BatchNormSPDDomain(nn.Module):
         assert domains is not None and domains.shape == data.shape[:1], (
             "domains must give the domain of each SPD matrix"
         )
-        assert 0 <= domains.min() and domains.max() < self.n_domains, (
+        assert domains.min() >= 0 and domains.max() < self.n_domains, (
             f"domains must be in 0, ..., {self.n_domains - 1}"
         )
         data_transformed = torch.empty_like(data)

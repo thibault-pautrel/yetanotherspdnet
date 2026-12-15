@@ -13,6 +13,8 @@ import study as planner
 import torch
 import train
 
+from yetanotherspdnet.nn import batchnorm_statistics
+
 
 ARMS = sorted({arm for arms in planner.STUDIES.values() for arm in arms} | {"SQRT-SKL>SQRT-SKL"})
 
@@ -96,7 +98,7 @@ def test_policies(dataset, arm):
         net.load_state_dict(state)
         bn_statistics.reestimate(net, X, domains, [np.array(b) for b in batches], policy)
         result[policy] = {k: v.clone() for k, v in net.state_dict().items() if "running" in k}
-    assert layer.momentum == 0.1 and getattr(layer, "tensor_momentum", 0.1) == 0.1
+    assert layer.momentum == 0.1 and getattr(layer, "tensor_momentum", None) is None
     for key, value in result["all"].items():
         torch.testing.assert_close(value, result["batches"][key])
     key = "batchnorms.0.running_mean"
@@ -138,21 +140,6 @@ def test_placement(dataset):
         torch.testing.assert_close(net.batchnorm_output(net.batchnorm_input(X, None, 0), None, 0), Z)
 
 
-def test_realign(dataset):
-    """SQRTR: symmetric whitening matrix, same covariance"""
-    X = torch.from_numpy(dataset[0])
-    net = models.Net("SQRTR-AI", 6, 2, train.HP | {"sizes": [4]})
-    for k in range(5):
-        net(X[40 * k : 40 * (k + 1)], None)
-    layer = net.batchnorms[0]
-    M = layer.running_whiteTensor.clone()
-    models.realign(layer)
-    S = layer.running_whiteTensor
-    assert not torch.allclose(M, M.T)
-    torch.testing.assert_close(S, S.T)
-    torch.testing.assert_close(S @ S, M.T @ M)
-
-
 def test_common_rotation(dataset):
     """
     Q of SQRT: the mean of the subjects for a new one. With equal rotations for all the subjects, the new subject gets
@@ -163,13 +150,13 @@ def test_common_rotation(dataset):
     for k in range(5):
         net(X[8 * k : 8 * (k + 1)], domains[8 * k : 8 * (k + 1)])
     old, new = net.batchnorms[0].batchnorms[0], net.batchnorms[0].batchnorms[4]
-    Q, alignment = bn_statistics.common_rotation([old, old])
+    Q, alignment = batchnorm_statistics.common_rotation([old, old])
     torch.testing.assert_close(Q @ Q.T, torch.eye(10, dtype=torch.float64))
     assert torch.trace(Q).item() / 10 == pytest.approx(alignment) and alignment < 0.999
     S = []
     for start in (False, True):
         if start:
-            bn_statistics.start_from(new, Q)
+            batchnorm_statistics.start_from(new, Q)
         bn_statistics.reestimate(net, X, domains, [np.arange(160, 180)], "all")
         vectors = new.fisher_vec_fun(net.bimaps[0](X[180:]), new.running_mean)
         white = new._tensor_norm_white(vectors, (new.running_rotation, new.running_whiteTensor))

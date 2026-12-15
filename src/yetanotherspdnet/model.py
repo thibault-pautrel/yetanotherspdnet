@@ -42,6 +42,7 @@ class SPDnet(nn.Module):
         batchnorm_tensor_full_mode: str = "ledoit_wolf",
         batchnorm_tensor_adaptive_momentum: float = 0.1,
         batchnorm_tensor_shrinkage: float = 0.0,
+        batchnorm_tensor_options: dict | None = None,
         batchnorm_n_domains: int | None = None,
         batchnorm_bias_mode: str = "shared",
         vec_type: str = "vec",
@@ -167,6 +168,11 @@ class SPDnet(nn.Module):
             Full format only: weight of the scalar normalization in the normalization matrix
             (0 or 1 in "sqrt" mode). Default is 0.0
 
+        batchnorm_tensor_options : dict | None, optional
+            Other options of BatchNormSPDMeanMultivariateVariance: tensor_bias_format, tensor_bias_init,
+            tensor_momentum, tensor_realign_every, tensor_scalar_mode, tensor_diagonal_mode.
+            Default is None
+
         batchnorm_n_domains : int | None, optional
             If not None, each batchnorm layer is a BatchNormSPDDomain with this number of domains,
             and forward needs the domain of each sample.
@@ -232,6 +238,7 @@ class SPDnet(nn.Module):
         self.batchnorm_tensor_full_mode = batchnorm_tensor_full_mode
         self.batchnorm_tensor_adaptive_momentum = batchnorm_tensor_adaptive_momentum
         self.batchnorm_tensor_shrinkage = batchnorm_tensor_shrinkage
+        self.batchnorm_tensor_options = batchnorm_tensor_options or {}
         self.batchnorm_n_domains = batchnorm_n_domains
         self.batchnorm_bias_mode = batchnorm_bias_mode
 
@@ -319,6 +326,7 @@ class SPDnet(nn.Module):
                         tensor_full_mode=self.batchnorm_tensor_full_mode,
                         tensor_adaptive_momentum=self.batchnorm_tensor_adaptive_momentum,
                         tensor_shrinkage=self.batchnorm_tensor_shrinkage,
+                        **self.batchnorm_tensor_options,
                         device=self.device,
                         dtype=self.dtype,
                     )
@@ -395,6 +403,7 @@ class SPDnet(nn.Module):
                             tensor_full_mode=self.batchnorm_tensor_full_mode,
                             tensor_adaptive_momentum=self.batchnorm_tensor_adaptive_momentum,
                             tensor_shrinkage=self.batchnorm_tensor_shrinkage,
+                            **self.batchnorm_tensor_options,
                             device=self.device,
                             dtype=self.dtype,
                         )
@@ -569,6 +578,7 @@ class SPDnet(nn.Module):
             f"  batchnorm_tensor_full_mode={self.batchnorm_tensor_full_mode},\n"
             f"  batchnorm_tensor_adaptive_momentum={self.batchnorm_tensor_adaptive_momentum},\n"
             f"  batchnorm_tensor_shrinkage={self.batchnorm_tensor_shrinkage},\n"
+            f"  batchnorm_tensor_options={self.batchnorm_tensor_options},\n"
         )
 
     def _domains_repr(self) -> str:
