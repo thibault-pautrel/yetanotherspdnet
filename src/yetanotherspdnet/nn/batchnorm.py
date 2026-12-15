@@ -1186,6 +1186,13 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
         )
 
 
+def _ledoit_wolf_variance(data: torch.Tensor) -> torch.Tensor:
+    """
+    Diagonal of the Ledoit-Wolf covariance of the rows of data
+    """
+    return torch.diagonal(LedoitWolfCovariance.apply(data))
+
+
 def _transport_fun_identity(
     tensor: torch.Tensor, current_reference: torch.Tensor, new_reference: torch.Tensor
 ) -> torch.Tensor:
@@ -1399,6 +1406,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         tensor_bias_init: float | None = None,
         tensor_momentum: float | None = None,
         tensor_scalar_mode: str = "unit",
+        tensor_diagonal_mode: str = "sample",
         device: torch.device = torch.device("cpu"),
         dtype: torch.dtype = torch.float64,
     ) -> None:
@@ -1532,6 +1540,11 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             (see _skl_scalar_variance). "trace": trace of their covariance, as for the other means.
             Default is "unit"
 
+        tensor_diagonal_mode : str, optional
+            Variances of tensor_format="diagonal": "sample", the ones of the batch, or "ledoit_wolf",
+            the diagonal of the Ledoit-Wolf estimate of their covariance, i.e., the variances of
+            the batch shrunk towards their mean. Default is "sample"
+
         device: torch.device, optional
             Device on which to store the parameters.
             Default is torch.device("cpu")
@@ -1561,6 +1574,8 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         self.tensor_momentum = momentum if tensor_momentum is None else tensor_momentum
         self._check_choice("tensor_scalar_mode", tensor_scalar_mode, ("unit", "dim", "trace"))
         self.tensor_scalar_mode = tensor_scalar_mode
+        self._check_choice("tensor_diagonal_mode", tensor_diagonal_mode, ("sample", "ledoit_wolf"))
+        self.tensor_diagonal_mode = tensor_diagonal_mode
         full_modes = ["ledoit_wolf", "adaptive", "adaptive_running", "sqrt"]
         assert tensor_full_mode in full_modes, (
             f"expected tensor_full_mode in {full_modes}, got {tensor_full_mode}"
@@ -1605,7 +1620,11 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         # to compute variance or covariance of Fisher vectors
         if self.tensor_format == "diagonal":
             self.transport_tensor_fun = _transport_fun_identity
-            self.var_fun = SampleVariance.apply
+            self.var_fun = (
+                SampleVariance.apply
+                if self.tensor_diagonal_mode == "sample"
+                else _ledoit_wolf_variance
+            )
             self.get_norm_var = self.get_norm_var_identity
             # set running tensor
             self.register_buffer(
