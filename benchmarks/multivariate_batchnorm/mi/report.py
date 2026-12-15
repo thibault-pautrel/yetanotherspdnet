@@ -19,10 +19,10 @@ import os
 import numpy as np
 from scipy.stats import wilcoxon
 from study import GEOMETRIES, SCORE, SEEDS, STUDIES, Study, variants
-from train import ADAPTED, SOURCE
+from train import SOURCE
 
 
-SCORES = (*(f"adapted_{p}" for p in ADAPTED), *(f"source_{p}" for p in SOURCE))
+SCORES = ("adapted_all", "adapted_batches", "adapted_identity", *(f"source_{p}" for p in SOURCE))
 PLANNED = ("ADA", "LW", "MEAN")  # SQRT against each of them
 
 

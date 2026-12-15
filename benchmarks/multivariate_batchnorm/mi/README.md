@@ -9,14 +9,15 @@ scopes: one batch norm per subject (`subject`, by default: own statistics, share
 | `MEAN` | none | mean |
 | `SCAL` (AI) | scalar variance | mean, scalar |
 | `GBWBN` (Bures-Wasserstein) | scalar variance | mean, scalar, metric |
-| `DIAG` | variance of each coordinate | mean, diagonal |
+| `DIAG` | variance of each coordinate, shrunk towards their mean (`-raw`: not shrunk) | mean, diagonal |
 | `LW` | full covariance, Ledoit-Wolf | mean, full |
 | `ADA` | full covariance with memory | mean, full |
 | `SQRT` | the one of `ADA`, rank-K update of the whitening matrix, no d x d eigendecomposition | mean, full |
 | `SQRTR` | `SQRT`, whitening matrix made symmetric again every 10 steps | mean, full |
 | `SCALF` | scalar variance (`SCALF-SKL`: dispersion 1, `SCALF-SKL-dim`: dispersion d) | mean, full |
 
-Options of an arm: `-after` (batch norm after ReEig), `-nomean`, `-kron`. Two blocks: `SQRT-AI>SQRT-AI`. See `models.py`.
+Options of an arm: `-after` (batch norm after ReEig), `-transport` (parallel transport instead of whitening), `-nomean`,
+`-kron`. Two blocks: `SQRT-AI>SQRT-AI`. See `models.py`.
 
 ## Files
 
@@ -31,11 +32,8 @@ The one of M. Gallet (evp4, then s2): 48 settings drawn once and shared by all t
 learning rate, no validation during training, one global scale factor, isometric vectorization. Then the 3 best settings
 of each arm on 3 folds, and the best one on every fold with 3 seeds. Differences with evp4:
 
-- the budget is a number of gradient steps, not of epochs;
 - beta, alpha (momenta of mbn-1-layer), theta (GBWBN) and the initial tensor bias are drawn too;
 - confirmation on 3 folds before the selection, which uses the adapted validation accuracy;
-- parallel transport in the multivariate batch norms, as in mbn-1-layer (his: whitening);
-- `DIAG` uses the variances of the batch, as the layer (his: shrunk towards their mean);
 - warm-up of the running statistics for every batch norm: step max(beta, 1 / b) at batch b.
 
 `SCALF`, `ADA` and `SQRT` mix the batch (weight alpha) with a memory. `SCAL`, `DIAG` and `LW` use the batch alone. With one
@@ -46,6 +44,8 @@ first half of each session of a new subject (of each run type on PhysionetMI) re
 Limits: a validation subject of a fold is a test subject of another one, so the absolute accuracies are slightly
 optimistic, for all the arms alike. On PhysionetMI, the 10 or 11 test subjects of a fold share their models, so the
 p-values are slightly optimistic too.
+
+With `SQRT`, a new subject takes the mean rotation Q of the training subjects (`adapted_identity`: Q = I).
 
 Scores: `adapted_*` (after this adaptation), `source_*` (statistics of the training subjects, scope `pool`).
 
@@ -62,7 +62,7 @@ python study.py status main --dataset BNCI2014_001    # progress
 python report.py main --dataset BNCI2014_001 --out reports
 ```
 
-The other studies: `placement`, `options`, and `momentum` after `main --scopes pool`. `--scopes pool`: common batch norm.
+The other studies: `placement`, `transport`, `options`, and `momentum` after `main --scopes pool`. `--scopes pool`: common batch norm.
 `--arms`: some arms only. The score of the draws is relative to the mean of the arms of the study: keep the same list of
 arms until its end.
 

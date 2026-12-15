@@ -53,7 +53,7 @@ def test_split(dataset):
 def test_train(dataset, scope, arm):
     if arm == "GBWBN":
         pytest.importorskip("yetanotherspdnet_main")
-    hp = train.HP | {"sizes": [4, 3][-len(models.parse(arm)) :], "batch": 8, "steps": 40, "beta_tensor": 0.02}
+    hp = train.HP | {"sizes": [4, 3][-len(models.parse(arm)) :], "batch": 8, "epochs": 2, "beta_tensor": 0.02}
     out = train.train(dataset, scope, arm, 0, 1, hp, 5)
     assert np.isfinite(out["train_loss"]).all() and len(out["subjects"]["test"]) == 1
     assert ("source_batches" in out["test"]) == (scope == "pool")
@@ -64,7 +64,7 @@ def test_train(dataset, scope, arm):
 
 
 def test_seed_and_failure(dataset, tmp_path):
-    hp = train.HP | {"sizes": [4], "batch": 8, "steps": 20}
+    hp = train.HP | {"sizes": [4], "batch": 8, "epochs": 1}
     losses = [train.train(dataset, "pool", "SQRT-AI", 0, seed, hp, 5)["train_loss"] for seed in (1, 2)]
     assert losses[0] != losses[1]
     job = {"scope": "pool", "arm": "MEAN-AI", "fold": 0, "seed": 1, "hp": hp | {"lr": 1e30}}
@@ -153,20 +153,28 @@ def test_realign(dataset):
     torch.testing.assert_close(S @ S, M.T @ M)
 
 
-def test_alignment(dataset):
-    """tr(Q) / d is 1 for a symmetric whitening matrix, less once Q has drifted"""
-    X = torch.from_numpy(dataset[0])
-    values = []
-    for arm in ("SQRT-AI", "SQRTR-AI"):
-        net = models.Net(arm, 6, 2, train.HP | {"sizes": [4], "beta": 0.5})
-        for k in range(5):
-            net(X[40 * k : 40 * (k + 1)], None)
-        layer = net.batchnorms[0]
-        layer.running_rotation = torch.eye(4, dtype=torch.float64)
-        if arm == "SQRTR-AI":
-            models.realign(layer)
-        values.append(models.alignment(layer))
-    assert values[0] < 0.999 and values[1] == pytest.approx(1)
+def test_common_rotation(dataset):
+    """
+    Q of SQRT: the mean of the subjects for a new one. With equal rotations for all the subjects, the new subject gets
+    this rotation, and its trials are whitened as with Q = I up to this rotation
+    """
+    X, domains = torch.from_numpy(dataset[0]), torch.arange(200) // 40
+    net = models.Net("SQRT-AI", 6, 2, train.HP | {"sizes": [4], "beta": 0.5}, n_domains=5)
+    for k in range(5):
+        net(X[8 * k : 8 * (k + 1)], domains[8 * k : 8 * (k + 1)])
+    old, new = net.batchnorms[0].batchnorms[0], net.batchnorms[0].batchnorms[4]
+    Q, alignment = bn_statistics.common_rotation([old, old])
+    torch.testing.assert_close(Q @ Q.T, torch.eye(10, dtype=torch.float64))
+    assert torch.trace(Q).item() / 10 == pytest.approx(alignment) and alignment < 0.999
+    S = []
+    for start in (False, True):
+        if start:
+            bn_statistics.start_from(new, Q)
+        bn_statistics.reestimate(net, X, domains, [np.arange(160, 180)], "all")
+        vectors = new.fisher_vec_fun(net.bimaps[0](X[180:]), new.running_mean)
+        white = new._tensor_norm_white(vectors, (new.running_rotation, new.running_whiteTensor))
+        S.append(new.coordinates_transport_fun(white, new.running_mean, new.Covbias))
+    torch.testing.assert_close(S[1], S[0] @ Q.T)
 
 
 def test_warm_up(dataset):

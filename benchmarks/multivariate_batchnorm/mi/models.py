@@ -7,7 +7,7 @@ An arm names the batch norm of each block, <kind>-<geometry>[-<option>...], the 
     MEAN   nothing (Brooks et al. 2019)
     SCAL   scalar variance, scalar bias (Kobler et al. 2022), AI only
     GBWBN  scalar variance of the generalized Bures-Wasserstein metric (Wang et al. 2025), yetanotherspdnet main
-    DIAG   variance of each coordinate, diagonal bias
+    DIAG   variance of each coordinate, shrunk towards their mean (Ledoit-Wolf), diagonal bias
     LW     full covariance, Ledoit-Wolf estimate of the batch, full bias
     ADA    full covariance, running covariance mixed with the batch one, full bias
     SQRT   covariance of ADA, whitening matrix updated at rank K without d x d eigendecomposition, full bias
@@ -16,7 +16,9 @@ An arm names the batch norm of each block, <kind>-<geometry>[-<option>...], the 
 - geometry: AI, or SKL (symmetrized Kullback-Leibler)
 - options
     after   batch norm after ReEig: BiMap -> ReEig -> BN (all the blocks)
+    transport  parallel transport of the coordinates and of the tensor (norm_and_bias_mode of the layer), not whitening
     dim     SCALF-SKL: the normalized batch has dispersion d instead of 1 (tensor_scalar_mode of the layer)
+    raw     DIAG: variances of the batch, without shrinkage (tensor_diagonal_mode of the layer)
     nomean  no learned mean (Gamma = I)
     kron    the tensor bias is vech(Z) -> vech(A Z A)
 Example of two blocks: SQRT-SKL>SQRT-SKL
@@ -44,7 +46,7 @@ TENSORS = {
     "SQRT": {"tensor_format": "full", "tensor_full_mode": "sqrt"},
     "SQRTR": {"tensor_format": "full", "tensor_full_mode": "sqrt"},
 }
-OPTIONS = {"after", "dim", "nomean", "kron"}
+OPTIONS = {"after", "transport", "dim", "raw", "nomean", "kron"}
 REALIGN_EVERY = 10
 
 
@@ -75,13 +77,15 @@ def make_batchnorm(kind, geometry, options, n, hp):
         return BatchNormSPDMeanScalarVariance(n, **common)
     dim = n * (n + 1) // 2
     common |= {
-        "norm_and_bias_mode": "parallel_transport",
+        "norm_and_bias_mode": "parallel_transport" if "transport" in options else "whitening",
         "tensor_momentum": hp["beta_tensor"],
         # total variance of the output at initialization: 1, or n
         "tensor_bias_init": ((n if hp["scale"] == "q" else 1) / dim) ** 0.5,
     }
     if kind in ("ADA", "SQRT", "SQRTR", "SCALF"):
         common["tensor_adaptive_momentum"] = hp["alpha"]
+    if kind == "DIAG" and "raw" not in options:
+        common["tensor_diagonal_mode"] = "ledoit_wolf"
     if "kron" in options:
         common["tensor_bias_format"] = "kronecker"
     if "dim" in options:
@@ -151,17 +155,6 @@ def warm_up(layer, hp):
     layer.momentum = max(hp["beta"], 1 / layer.n_batches)
     if hasattr(layer, "tensor_momentum"):
         layer.tensor_momentum = max(hp["beta_tensor"] or hp["beta"], 1 / layer.n_batches)
-
-
-@torch.no_grad()
-def alignment(layer):
-    """
-    tr(Q) / d, with Q the orthogonal factor of the whitening matrix Q C^(-1/2) of SQRT: 1 for Q = I, about 0 for an
-    unrelated rotation. With one batch norm per subject, Q drifts for each subject while the biases and the head are shared
-    """
-    eye = torch.eye(layer.dim, dtype=layer.running_mean.dtype, device=layer.running_mean.device)
-    U, _, Vh = torch.linalg.svd(layer._tensor_norm_white(eye, (layer.running_rotation, layer.running_whiteTensor)).T)
-    return (torch.trace(U @ Vh) / layer.dim).item()
 
 
 @torch.no_grad()

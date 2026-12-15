@@ -17,13 +17,40 @@ from yetanotherspdnet.nn.batchnorm import (
 )
 
 
+def orthogonal_factor(layer, mean):
+    """Q of the whitening matrix Q C^(-1/2) of SQRT, transported from its running mean to mean"""
+    P = layer._transport_rotation(layer.running_mean, mean) @ layer.running_rotation
+    eye = torch.eye(layer.dim, dtype=mean.dtype, device=mean.device)
+    U, _, Vh = torch.linalg.svd(layer._tensor_norm_white(eye, (P, layer.running_whiteTensor)).T)
+    return U @ Vh
+
+
+@torch.no_grad()
+def common_rotation(layers):
+    """
+    SQRT with one batch norm per subject: (orthogonal factor of the mean of the Q of the subjects, at the learned mean,
+    average tr(Q) / d). Q drifts for each subject, while the biases and the head are shared. tr(Q) / d is 1 for Q = I,
+    about 0 for an unrelated rotation
+    """
+    Q = torch.stack([orthogonal_factor(layer, layer.Covbias) for layer in layers])
+    U, _, Vh = torch.linalg.svd(Q.mean(0))
+    return U @ Vh, torch.diagonal(Q, dim1=1, dim2=2).mean().item()
+
+
+def start_from(layer, Q):
+    """the batch norm of a new subject takes the rotation Q of common_rotation instead of the identity"""
+    layer.running_mean = layer.Covbias.clone()
+    layer.running_rotation = torch.eye(layer.n_features, dtype=Q.dtype, device=Q.device)
+    layer.running_whiteTensor = Q
+
+
 def reestimate_full(layer, batches):
     """
     ADA and SQRT: mean of the batch means along the curve of the layer, covariance of the Fisher vectors at their batch
     means, transported to this mean. Ledoit-Wolf estimate: the sample covariance is singular with fewer trials than
     dimensions, and the two are close with many trials.
     SQRT: the whitening matrix becomes Q C^(-1/2), with the orthogonal factor Q of the trained one, transported to the
-    new mean: the bias and the head were trained in the frame of Q. A new subject with its own batch norm has Q = I
+    new mean: the bias and the head were trained in the frame of Q. A new subject with its own batch norm has Q = I, or the Q of start_from
     """
     means = [layer.mean_fun(batch) for batch in batches]
     mean = means[0]
@@ -35,12 +62,8 @@ def reestimate_full(layer, batches):
     ]
     C = LedoitWolfCovariance.apply(torch.cat(S))
     if layer.is_sqrt:
-        P = layer._transport_rotation(layer.running_mean, mean) @ layer.running_rotation
-        eye = torch.eye(layer.dim, dtype=C.dtype, device=C.device)
-        W = layer._tensor_norm_white(eye, (P, layer.running_whiteTensor)).T
-        U, _, Vh = torch.linalg.svd(W)
+        layer.running_whiteTensor = orthogonal_factor(layer, mean) @ inv_sqrtm_SPD(C)[0]
         layer.running_rotation = torch.eye(layer.n_features, dtype=C.dtype, device=C.device)
-        layer.running_whiteTensor = U @ Vh @ inv_sqrtm_SPD(C)[0]
     else:
         layer.running_covTensor = C
     layer.running_mean = mean

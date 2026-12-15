@@ -12,6 +12,7 @@ A failed run scores 0. The selection of an arm is written in selected_<study>_<s
 Studies (arms: models.py):
 - main: the batch norms, one block, BiMap -> BN -> ReEig;
 - placement: some of them after ReEig;
+- transport: parallel transport instead of whitening, for the full batch norms;
 - options: no learned mean, Kronecker bias;
 - momentum: the selected settings of main with other momenta of the running statistics (variants).
 The default scope is "subject", one batch norm per subject. It is "pool" for momentum: a new subject has no running
@@ -41,10 +42,15 @@ RESULTS = os.environ.get("MBN_RESULTS", "results")
 KINDS = ("MEAN", "DIAG", "LW", "ADA", "SQRT", "SQRTR", "SCALF")
 GEOMETRIES = ("AI", "SKL")
 STUDIES = {
-    "main": ("NONE", "SCAL-AI", "GBWBN", *(f"{k}-{g}" for k in KINDS for g in GEOMETRIES), "SCALF-SKL-dim"),
-    "placement": tuple(f"{k}-{g}-after" for k in ("MEAN", "LW", "SQRT", "SCALF") for g in GEOMETRIES),
-    "options": tuple(f"{k}-{g}-{o}" for o in ("nomean", "kron") for k in ("SQRT", "SCALF") for g in GEOMETRIES),
-    "momentum": tuple(f"{k}-{g}" for k in ("MEAN", "LW", "SQRT", "SCALF") for g in GEOMETRIES),
+    "main": (
+        *("NONE", "SCAL-AI", "GBWBN"),
+        *(f"{kind}-{g}" for kind in KINDS for g in GEOMETRIES),
+        *("DIAG-AI-raw", "DIAG-SKL-raw", "SCALF-SKL-dim"),
+    ),
+    "placement": tuple(f"{kind}-{g}-after" for kind in ("MEAN", "LW", "SQRT", "SCALF") for g in GEOMETRIES),
+    "transport": tuple(f"{kind}-{g}-transport" for kind in ("LW", "ADA", "SQRT", "SQRTR") for g in GEOMETRIES),
+    "options": tuple(f"{kind}-{g}-{o}" for o in ("nomean", "kron") for kind in ("SQRT", "SCALF") for g in GEOMETRIES),
+    "momentum": tuple(f"{kind}-{g}" for kind in ("MEAN", "LW", "SQRT", "SCALF") for g in GEOMETRIES),
 }
 
 N_DRAWS, TOP, CONFIRMATION = 48, 3, 3
@@ -76,9 +82,9 @@ def draws(dataset, n_blocks):
             HP
             | {
                 "sizes": sizes,
-                "batch": rng.choice((16, 32, 64, 128, 256)),
+                "batch": rng.choice((16, 32, 48, 64, 96, 128, 256)),
                 "lr": log_uniform(1e-3, 0.3),
-                "steps": round(log_uniform(2000, 12000)),
+                "epochs": rng.randint(40, 150),
                 "eps": log_uniform(1e-5, 0.1),
                 "beta": log_uniform(0.01, 0.5),
                 "alpha": log_uniform(0.01, 0.9),
@@ -126,7 +132,7 @@ class Study:
 
     def path(self, job):
         change = "".join(f"_{k}{v:.3g}" for k, v in job["change"].items())
-        if job["hp"]["steps"] > MAX_STEPS:  # trial
+        if MAX_STEPS:  # trial
             change += f"_steps{MAX_STEPS}"
         name = f"draw{job['draw']:02d}{change}_fold{job['fold']}_seed{job['seed']}.json"
         return os.path.join(RESULTS, self.dataset, job["scope"], job["arm"].replace(">", "+"), name)

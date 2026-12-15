@@ -9,10 +9,11 @@ statistics, shared biases, batches of a single subject).
 Scores of the final model on the validation and test subjects, always on the second half of their trials:
 - "source": statistics of the training subjects, with the policies of bn_statistics.py (scope "pool" only);
 - "adapted": statistics re-estimated on the first half of the trials of the subject, without labels, in one batch
-  ("adapted_all", the score that selects the settings) or by batches of the training size ("adapted_batches").
+  ("adapted_all", the score that selects the settings) or by batches of the training size ("adapted_batches"). With SQRT
+  in scope "subject", the new subject takes the mean rotation Q of the training subjects. "adapted_identity": Q = I.
 
 Hyperparameters (HP), alpha and beta are the ones of the working note mbn-1-layer:
-sizes, outputs of the BiMaps; batch; lr; steps, gradient steps; eps, threshold of ReEig; beta, momentum of the running
+sizes, outputs of the BiMaps; batch; lr; epochs; eps, threshold of ReEig; beta, momentum of the running
 statistics; beta_tensor, the same for the tensor only (None: beta); alpha, weight of the batch (ADA, SQRT, SQRTR,
 SCALF); theta, power of GBWBN; scale, total variance of the output at initialization, "1" or "q" (multivariate batch
 norms); decay, cosine decay of the learning rate.
@@ -27,8 +28,8 @@ import time
 import data
 import numpy as np
 import torch
-from bn_statistics import reestimate
-from models import REALIGN_EVERY, Net, alignment, realign, warm_up
+from bn_statistics import common_rotation, reestimate, start_from
+from models import REALIGN_EVERY, Net, realign, warm_up
 from spdnet_datasets.core.normalize import geometric_scale
 
 
@@ -36,7 +37,7 @@ HP = {
     "sizes": [16],
     "batch": 32,
     "lr": 0.03,
-    "steps": 6000,
+    "epochs": 100,
     "eps": 1e-3,
     "beta": 0.1,
     "beta_tensor": None,
@@ -46,8 +47,8 @@ HP = {
     "decay": False,
 }
 SCOPES = ("subject", "pool")
-MAX_STEPS = int(os.environ.get("MBN_STEPS") or 10**9)  # for a trial
-SOURCE, ADAPTED = ("running", "tensor", "batches", "all"), ("all", "batches")
+MAX_STEPS = int(os.environ.get("MBN_STEPS") or 0)  # for a trial, 0: no limit
+SOURCE = ("running", "tensor", "batches", "all")
 
 
 def make_batches(trials, domains, scope, size, generator):
@@ -75,17 +76,18 @@ def is_correct(model, X, y, domains):
 
 def fit(model, X, y, domains, parts, scope, hp, generator):
     """training; returns the training loss of each epoch and the seconds per step"""
-    optimizer = torch.optim.SGD(model.parameters(), lr=hp["lr"], momentum=0.9)
-    steps = min(hp["steps"], MAX_STEPS)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, steps) if hp["decay"] else None
     ids = domains.cpu().numpy()
+    optimizer = torch.optim.SGD(model.parameters(), lr=hp["lr"], momentum=0.9)
+    batches = make_batches(parts["train"], ids, scope, hp["batch"], generator)
+    steps = min(hp["epochs"] * len(batches), MAX_STEPS or math.inf)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, steps) if hp["decay"] else None
     blocks = range(len(model.batchnorms))
     losses, step = [], 0
     model.train()
     start = time.perf_counter()
     while step < steps:
         epoch = []
-        for batch in make_batches(parts["train"], ids, scope, hp["batch"], generator)[: steps - step]:
+        for batch in batches[: steps - step]:
             layers = [(block, layer) for block in blocks for layer in model.layers(block, ids[batch[0]])]
             for _, layer in layers:
                 warm_up(layer, hp)
@@ -104,18 +106,29 @@ def fit(model, X, y, domains, parts, scope, hp, generator):
             if not math.isfinite(epoch[-1]):
                 raise FloatingPointError(f"training loss {epoch[-1]} at step {step}")
         losses.append(float(np.mean(epoch)))
+        batches = make_batches(parts["train"], ids, scope, hp["batch"], generator)
     return losses, (time.perf_counter() - start) / steps
 
 
 @torch.no_grad()
 def score(model, X, y, domains, parts, scope, size, generator):
-    """{"val" or "test": {statistics: accuracy of each subject}}"""
+    """({"val" or "test": {statistics: accuracy of each subject}}, average tr(Q) / d of SQRT over the subjects or None)"""
     ids = domains.cpu().numpy()
     trained = {k: v.clone() for k, v in model.state_dict().items()}
+    rotations, alignments = {}, []
+    if scope == "subject":
+        for block in range(len(model.batchnorms)):
+            layers = [layer for d in np.unique(ids[parts["train"]]) for layer in model.layers(block, d)]
+            if layers and getattr(layers[0], "is_sqrt", False):
+                rotations[block], alignment = common_rotation(layers)
+                alignments.append(alignment)
 
-    def correct(policy, trials, batches):
+    def correct(policy, trials, batches, common=False):
         """with the statistics re-estimated on batches; all the trials are errors if these cannot be computed"""
         model.load_state_dict(trained)
+        for block, Q in rotations.items() if common else ():
+            for layer in model.layers(block, ids[trials[0]]):
+                start_from(layer, Q)
         try:
             reestimate(model, X, domains, batches, policy)
         except torch.linalg.LinAlgError:
@@ -133,12 +146,15 @@ def score(model, X, y, domains, parts, scope, size, generator):
                 found = np.zeros(len(X), dtype=bool)
                 found[parts[part]] = correct(policy, parts[part], batches)
                 scores[part][f"source_{policy}"] = [found[own].mean().item() for own in trials]
-        for policy in ADAPTED:
-            scores[part][f"adapted_{policy}"] = []
+        for name, policy in (("adapted_all", "all"), ("adapted_batches", "batches"), ("adapted_identity", "all")):
+            common = name != "adapted_identity"
+            if not common and not rotations:
+                continue
+            scores[part][name] = []
             for own in trials:
                 batches = make_batches(calibration[ids[calibration] == ids[own[0]]], ids, scope, size, generator)
-                scores[part][f"adapted_{policy}"].append(correct(policy, own, batches).mean().item())
-    return scores
+                scores[part][name].append(correct(policy, own, batches, common).mean().item())
+    return scores, float(np.mean(alignments)) if alignments else None
 
 
 def train(dataset, scope, arm, fold, seed, hp, n_folds, device="cpu"):
@@ -154,14 +170,12 @@ def train(dataset, scope, arm, fold, seed, hp, n_folds, device="cpu"):
     model = Net(arm, X.shape[-1], int(labels.max()) + 1, hp, n_domains).to(device)
     generator = torch.Generator().manual_seed(seed)
     losses, seconds = fit(model, X, y, domains, parts, scope, hp, generator)
-    trained = np.unique(domains.cpu().numpy()[parts["train"]]) if scope == "subject" else [0]
-    layers = [layer for block in range(len(model.batchnorms)) for d in trained for layer in model.layers(block, d)]
-    alignments = [alignment(layer) for layer in layers if getattr(layer, "is_sqrt", False)]
-    return score(model, X, y, domains, parts, scope, hp["batch"], generator) | {
+    scores, alignment = score(model, X, y, domains, parts, scope, hp["batch"], generator)
+    return scores | {
         "subjects": {part: np.unique(subjects[parts[part]]).tolist() for part in ("val", "test")},
         "train_loss": losses,
         "seconds_per_step": seconds,
-        "alignment": float(np.mean(alignments)) if alignments else None,
+        "alignment": alignment,
     }
 
 
