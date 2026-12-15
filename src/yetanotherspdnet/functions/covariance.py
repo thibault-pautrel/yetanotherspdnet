@@ -121,7 +121,7 @@ def ledoit_wolf_covariance(
     SCM = symmetrize(X.transpose(-2, -1) @ X / n_samples)
     # Target matrix
     nu = torch.sum(torch.diagonal(SCM, dim1=-1, dim2=-2), axis=-1) / n_features
-    Target = torch.diag_embed(nu.unsqueeze(-1) * torch.ones(SCM.shape[:-1]))
+    Target = torch.diag_embed(nu.unsqueeze(-1).expand(SCM.shape[:-1]))
     # Shrinkage parameter
     row_norms_squared = torch.sum(X**2, dim=-1)
     sum_fourth_powers = torch.sum(row_norms_squared**2, dim=-1)
