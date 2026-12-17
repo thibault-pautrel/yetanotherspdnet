@@ -6,7 +6,12 @@ during training, final model scored. Covariances multiplied by the scalar that g
 mean eigenvalue of 1. Batch norm common to all subjects (scope "pool") or one per subject (scope "subject": own
 statistics, shared biases, batches of a single subject).
 
-Scores of the final model on the validation and test subjects, always on the second half of their trials:
+Known subjects (scopes "known_..."): training, validation and test trials of the same subjects (data.split_known).
+"known_pool": one batch norm; "known_subject": one per subject, own statistics and own biases (GroupBN of M. Gallet);
+"known_shared": own statistics, shared biases. As his grouped loaders, the batches have exactly min(batch, trials of the
+subject) trials, and the incomplete last one is dropped. Scores "source_<policy>" only, by subject.
+
+Scores of the final model on new validation and test subjects, always on the second half of their trials:
 - "source": statistics of the training subjects, with the policies of bn_statistics.py (scope "pool" only);
 - "adapted": statistics re-estimated on the first half of the trials of the subject, without labels, in one batch
   ("adapted_all", the score that selects the settings) or by batches of the training size ("adapted_batches"). With SQRT
@@ -49,17 +54,26 @@ HP = {
     "decay": False,
 }
 SCOPES = ("subject", "pool")
+KNOWN = ("known_subject", "known_pool", "known_shared")
 MAX_STEPS = int(os.environ.get("MBN_STEPS") or 0)  # for a trial, 0: no limit
 SOURCE = ("running", "tensor", "batches", "all")
 
 
 def make_batches(trials, domains, scope, size, generator):
-    """trials in batches of about size trials, of one subject each in scope "subject", in random order"""
-    groups = [trials[domains[trials] == d] for d in np.unique(domains[trials])] if scope == "subject" else [trials]
+    """
+    trials in random batches of one subject each, or of all the subjects together in the scopes "pool". They have about
+    size trials, exactly min(size, trials of the group) in the scopes of known subjects
+    """
+    pool = scope in ("pool", "known_pool")
+    groups = [trials] if pool else [trials[domains[trials] == d] for d in np.unique(domains[trials])]
     batches = []
     for group in groups:
         group = group[torch.randperm(len(group), generator=generator).numpy()]
-        batches += np.array_split(group, max(1, round(len(group) / size)))
+        if scope in KNOWN:
+            own = min(size, len(group))
+            batches += [group[i : i + own] for i in range(0, len(group) - own + 1, own)]
+        else:
+            batches += np.array_split(group, max(1, round(len(group) / size)))
     return [batches[i] for i in torch.randperm(len(batches), generator=generator).tolist()]
 
 
@@ -135,15 +149,18 @@ def score(model, X, y, domains, parts, scope, size, generator):
         return is_correct(model, X[trials], y[trials], domains[trials])
 
     scores = {}
-    for part, calibration in (("val", parts["calib_val"]), ("test", parts["calib"])):
+    for part in ("val", "test"):
         trials = [parts[part][ids[parts[part]] == d] for d in np.unique(ids[parts[part]])]
         scores[part] = {}
-        if scope == "pool":
+        if scope == "pool" or scope in KNOWN:
             batches = make_batches(parts["train"], ids, scope, size, generator)
             for policy in SOURCE:
                 found = np.zeros(len(X), dtype=bool)
                 found[parts[part]] = correct(policy, parts[part], batches)
                 scores[part][f"source_{policy}"] = [found[own].mean().item() for own in trials]
+        if scope in KNOWN:
+            continue
+        calibration = parts[{"val": "calib_val", "test": "calib"}[part]]
         for name, policy in (("adapted_all", "all"), ("adapted_batches", "batches"), ("adapted_identity", "all")):
             common = name != "adapted_identity"
             if not common and not rotations:
@@ -159,13 +176,17 @@ def train(dataset, scope, arm, fold, seed, hp, n_folds, device="cpu"):
     """dataset: output of data.load"""
     torch.manual_seed(seed)
     covs, labels, subjects, sessions = dataset
-    parts = data.split(labels, subjects, sessions, n_folds, fold)
+    if scope in KNOWN:
+        parts = data.split_known(labels, subjects, sessions, fold)
+    else:
+        parts = data.split(labels, subjects, sessions, n_folds, fold)
     scale = geometric_scale(covs[parts["train"]])
     X = torch.from_numpy(covs * scale).to(device)
     y = torch.from_numpy(labels).long().to(device)
     domains = torch.from_numpy(np.unique(subjects, return_inverse=True)[1]).to(device)
-    n_domains = int(domains.max()) + 1 if scope == "subject" else None
-    model = Net(arm, X.shape[-1], int(labels.max()) + 1, hp, n_domains).to(device)
+    n_domains = None if scope in ("pool", "known_pool") else int(domains.max()) + 1
+    bias_mode = "domain" if scope == "known_subject" else "shared"
+    model = Net(arm, X.shape[-1], int(labels.max()) + 1, hp, n_domains, bias_mode).to(device)
     generator = torch.Generator().manual_seed(seed)
     losses, seconds = fit(model, X, y, domains, parts, scope, hp, generator)
     scores, alignment = score(model, X, y, domains, parts, scope, hp["batch"], generator)

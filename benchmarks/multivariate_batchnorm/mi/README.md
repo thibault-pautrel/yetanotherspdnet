@@ -49,6 +49,24 @@ With `SQRT`, a new subject takes the mean rotation Q of the training subjects (`
 
 Scores: `adapted_*` (after this adaptation), `source_*` (statistics of the training subjects, scope `pool`).
 
+## Known subjects
+
+Study `known`, as the group batch norms of M. Gallet on CI4R: the test trials come from the training subjects.
+
+- Scopes: `known_subject`, one batch norm per subject with its own statistics and biases; `known_pool`, a single one;
+  `known_shared`, own statistics and shared biases (with `--scopes`).
+- Folds: the trials of each (subject, session, class), in recording order, are cut into 5 contiguous blocks. Block k is
+  tested, block k + 1 is for validation.
+- Batches of one subject, of exactly min(batch, trials of the subject) trials, 64 at most.
+- Score: `source_batches`, statistics re-estimated by batches on the training trials. `source_running` (moving averages) and
+  `source_tensor` (tensor only re-estimated) are given too.
+- Selection: 48 draws; for each test fold, the 3 best ones on the folds whose validation trials are not tested, on all these
+  folds with 3 seeds; the best mean is tested. No score of the tested trials is used.
+
+Differences with his study: accuracy instead of macro F1 (balanced classes); alpha, beta, theta and the initial bias are drawn;
+the folds of the draws are balanced; warm-up of the running statistics; random batches in the re-estimation instead of the
+order of the file; tests on the 9 subjects instead of the 5 folds.
+
 ## On MUST
 
 ```bash
@@ -61,6 +79,8 @@ bash condor/submit.sh main BNCI2014_001               # --gpu: on GPUs, --flash:
 python study.py status main --dataset BNCI2014_001    # progress
 python report.py main --dataset BNCI2014_001 --out reports
 ```
+
+Known subjects: `submit.sh known BNCI2014_001 --flash`, `study.py status known ...`, `report.py known ...`.
 
 The other studies: `placement`, `transport`, `options`, and `momentum` after `main --scopes pool`. `--scopes pool`: common batch norm.
 `--arms`: some arms only. The score of the draws is relative to the mean of the arms of the study: keep the same list of

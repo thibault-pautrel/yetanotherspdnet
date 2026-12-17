@@ -1,6 +1,6 @@
 """
 Covariances of the motor-imagery data sets and cross-subject folds, both made by spdnet-datasets (MOABBDataset,
-subject_fold_splits).
+subject_fold_splits), and folds of known subjects.
 
 Export (network on the first use): one <data set>.npz in --out, with the upper triangles of the covariances
 (n_trials, n (n + 1) / 2), the labels, the subjects and the sessions. Band 8-32 Hz, 128 Hz, the window of the data set
@@ -22,6 +22,7 @@ DATASETS = {
     "BNCI2014_001": {"events": ["left_hand", "right_hand", "feet", "tongue"], "n_folds": 9},
     "PhysionetMI": {"events": ["left_hand", "right_hand", "hands", "feet"], "excluded": (88, 92, 100), "n_folds": 10},
 }
+KNOWN_FOLDS = 5  # blocks of trials of each subject
 # MNE configuration keys of the download folder of each data set
 MNE_KEYS = ("BNCI", "EEGBCI")
 
@@ -81,6 +82,25 @@ def split(labels, subjects, sessions, n_folds, fold):
     test subjects, the first half of each session
     """
     return subject_fold_splits(labels, subjects, sessions, n_folds)[f"subject_fold_{fold}"]
+
+
+def split_known(labels, subjects, sessions, fold):
+    """
+    Fold of known subjects: {"train", "val", "test"}, indices of trials, every subject in each part. As M. Gallet for
+    CI4R: the trials of each (subject, session, class), in recording order, are cut into KNOWN_FOLDS contiguous blocks;
+    block fold is tested, the next one is for validation
+    """
+    block = np.empty(len(labels), dtype=int)
+    cells = np.array([f"{s}/{session}/{y}" for s, session, y in zip(subjects, sessions, labels)])
+    for cell in np.unique(cells):
+        for k, trials in enumerate(np.array_split(np.flatnonzero(cells == cell), KNOWN_FOLDS)):
+            block[trials] = k
+    val = (fold + 1) % KNOWN_FOLDS
+    return {
+        "train": np.flatnonzero((block != fold) & (block != val)),
+        "val": np.flatnonzero(block == val),
+        "test": np.flatnonzero(block == fold),
+    }
 
 
 if __name__ == "__main__":

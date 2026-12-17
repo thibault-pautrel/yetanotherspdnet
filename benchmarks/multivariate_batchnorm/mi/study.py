@@ -9,14 +9,22 @@ Every arm is tuned with the same budget, as M. Gallet (evp4, then s2):
 3. final: the selected setting on every fold with every seed of SEEDS.
 A failed run scores 0. The selection of an arm is written in selected_<study>_<scope>.json and never changes afterwards.
 
+Study known (subjects seen in training), as the group batch norms of M. Gallet (make_groupbn.py, CI4R): 48 draws, then
+one selection per test fold k, without any score computed on its test trials. The validation trials of fold k - 1 are
+the test trials of fold k, so only the other folds are used: the TOP best draws on these folds are run on each of them
+with every seed of SEEDS, the best mean validation accuracy ("source_batches") is selected, and its runs on fold k
+give the test score.
+
 Studies (arms: models.py):
 - main: the batch norms, one block, BiMap -> BN -> ReEig;
 - placement: some of them after ReEig;
 - transport: parallel transport instead of whitening, for the full batch norms;
 - options: no learned mean, Kronecker bias;
-- momentum: the selected settings of main with other momenta of the running statistics (variants).
-The default scope is "subject", one batch norm per subject. It is "pool" for momentum: a new subject has no running
-statistics of its own.
+- momentum: the selected settings of main with other momenta of the running statistics (variants);
+- known: known subjects, one batch norm per subject with its own biases (scope "known_subject"), or a single one
+  ("known_pool"). With --scopes known_shared: own statistics, shared biases.
+The default scope of the others is "subject", one batch norm per subject. It is "pool" for momentum: a new subject has no
+running statistics of its own.
 
 Usage: python study.py status|select|run STUDY --dataset BNCI2014_001 [--scopes subject pool] [--arms ...] [--jobs N]
 status: runs to go; select: selected settings; run: the whole study on this machine (on HTCondor: condor/submit.sh).
@@ -32,9 +40,9 @@ import sys
 from multiprocessing import get_context
 
 import numpy as np
-from data import DATASETS
+from data import DATASETS, KNOWN_FOLDS
 from models import parse
-from train import HP, MAX_STEPS, SCOPES, run
+from train import HP, KNOWN, MAX_STEPS, SCOPES, run
 
 
 DATA = os.environ.get("MBN_DATA", "data")
@@ -51,6 +59,10 @@ STUDIES = {
     "transport": tuple(f"{kind}-{g}-transport" for kind in ("LW", "ADA", "SQRT", "SQRTR") for g in GEOMETRIES),
     "options": tuple(f"{kind}-{g}-{o}" for o in ("nomean", "kron") for kind in ("SQRT", "SCALF") for g in GEOMETRIES),
     "momentum": tuple(f"{kind}-{g}" for kind in ("MEAN", "LW", "SQRT", "SCALF") for g in GEOMETRIES),
+    "known": (
+        *("NONE", "SCAL-AI", "GBWBN"),
+        *(f"{kind}-{g}" for kind in ("MEAN", "LW", "ADA", "SQRT", "SQRTR", "SCALF") for g in GEOMETRIES),
+    ),
 }
 
 N_DRAWS, TOP, CONFIRMATION = 48, 3, 3
@@ -62,12 +74,19 @@ SIZES = {
     ("PhysionetMI", 1): ([8], [16], [24], [32]),
     ("PhysionetMI", 2): ([24, 8], [32, 8], [24, 16], [32, 16]),
 }
-SCORE = "adapted_all"
 
 
-def draws(dataset, n_blocks):
+def score_of(scope):
+    """name of the score that selects the settings and compares the arms"""
+    return "source_batches" if scope in KNOWN else "adapted_all"
+
+
+def draws(dataset, n_blocks, known=False):
     """the settings of a data set, [(hp, fold, seed)]"""
-    rng = random.Random(f"20261215-{dataset}-{n_blocks}")
+    rng = random.Random(f"20261215-{dataset}-{n_blocks}{'-known' if known else ''}")
+    n_folds = KNOWN_FOLDS if known else DATASETS[dataset]["n_folds"]
+    # known subjects: at most 64, as CI4R. Larger batches would drop up to 1/4 of the trials of a subject
+    batches = (16, 32, 48, 64) if known else (16, 32, 48, 64, 96, 128, 256)
 
     def balanced(values):
         values = [values[i % len(values)] for i in range(N_DRAWS)]
@@ -82,7 +101,7 @@ def draws(dataset, n_blocks):
             HP
             | {
                 "sizes": sizes,
-                "batch": rng.choice((16, 32, 48, 64, 96, 128, 256)),
+                "batch": rng.choice(batches),
                 "lr": log_uniform(1e-3, 0.3),
                 "epochs": rng.randint(40, 150),
                 "eps": log_uniform(1e-5, 0.1),
@@ -94,7 +113,7 @@ def draws(dataset, n_blocks):
             fold,
             rng.randrange(10**6),
         )
-        for sizes, fold in zip(balanced(SIZES[dataset, n_blocks]), balanced(range(DATASETS[dataset]["n_folds"])))
+        for sizes, fold in zip(balanced(SIZES[dataset, n_blocks]), balanced(range(n_folds)))
     ]
 
 
@@ -112,8 +131,10 @@ class Study:
 
     def __init__(self, name, dataset, scopes=None, arms=None):
         self.name, self.dataset = name, dataset
-        self.n_folds = DATASETS[dataset]["n_folds"]
-        self.scopes = scopes or (("pool",) if name == "momentum" else ("subject",))
+        self.known = name == "known"
+        self.n_folds = KNOWN_FOLDS if self.known else DATASETS[dataset]["n_folds"]
+        self.scopes = scopes or {"momentum": ("pool",), "known": KNOWN[:2]}.get(name, ("subject",))
+        assert all((scope in KNOWN) == self.known for scope in self.scopes), f"scopes of {name}: {self.scopes}"
         self.arms = arms or STUDIES[name]
         self.results = {}  # files already read
         self.selected = {}
@@ -126,8 +147,15 @@ class Study:
         study = "main" if self.name == "momentum" else self.name
         return os.path.join(RESULTS, self.dataset, f"selected_{study}_{scope}.json")
 
+    def arms_of(self, scope):
+        """known subjects: no batch norm in known_pool only, as M. Gallet"""
+        return [arm for arm in self.arms if arm != "NONE" or not self.known or scope == "known_pool"]
+
+    def draws(self, arm):
+        return draws(self.dataset, len(parse(arm)), self.known)
+
     def job(self, scope, arm, draw, fold, seed, change=None):
-        hp = draws(self.dataset, len(parse(arm)))[draw][0] | (change or {})
+        hp = self.draws(arm)[draw][0] | (change or {})
         return {"scope": scope, "arm": arm, "draw": draw, "change": change or {}, "fold": fold, "seed": seed, "hp": hp}
 
     def path(self, job):
@@ -153,19 +181,59 @@ class Study:
     def validation(self, job):
         """validation accuracy of a finished run, None for a failed one"""
         result = self.result(job)
-        return None if "error" in result else float(np.mean(result["val"][SCORE]))
+        return None if "error" in result else float(np.mean(result["val"][score_of(job["scope"])]))
 
     def drawn(self, scope, arm):
-        settings = draws(self.dataset, len(parse(arm)))
-        return [self.job(scope, arm, i, fold, seed) for i, (_, fold, seed) in enumerate(settings)]
+        return [self.job(scope, arm, i, fold, seed) for i, (_, fold, seed) in enumerate(self.draws(arm))]
 
     def final(self, scope, arm, change=None):
-        """runs of the selected setting"""
+        """runs of the selected setting, or of the one selected for each test fold"""
         draw = self.selected[f"{scope} {arm}"]["draw"]
-        return [self.job(scope, arm, draw, fold, seed, change) for fold in range(self.n_folds) for seed in SEEDS]
+        by_fold = draw if self.known else [draw] * self.n_folds
+        return [self.job(scope, arm, i, fold, seed, change) for fold, i in enumerate(by_fold) for seed in SEEDS]
+
+    def fold_means(self, scopes):
+        """mean validation accuracy of the successful draws of the arms on each fold"""
+        scores = {}
+        for job in (job for scope in scopes for arm in self.arms_of(scope) for job in self.drawn(scope, arm)):
+            if self.result(job) and self.validation(job) is not None:
+                scores.setdefault(job["fold"], []).append(self.validation(job))
+        return {fold: np.mean(values) for fold, values in scores.items()}
+
+    def mean_validation(self, scope, arm, draw, folds):
+        """mean validation accuracy of a setting over folds and SEEDS, a failed run counts 0"""
+        jobs = [self.job(scope, arm, draw, fold, seed) for fold in folds for seed in SEEDS]
+        return float(np.mean([self.validation(job) or 0.0 for job in jobs]))
+
+    def stage_known(self, scope):
+        """as stage, for the study known"""
+        arms = self.arms_of(scope)
+        todo = {arm: self.missing(self.drawn(scope, arm)) for arm in arms if f"{scope} {arm}" not in self.selected}
+        # the mean of a fold needs all the arms of all the scopes
+        if todo and any(self.missing(self.drawn(s, arm)) for s in self.scopes for arm in self.arms_of(s)):
+            return {arm: ("draws", todo.get(arm, [])) for arm in arms}
+        level, out = self.fold_means(self.scopes) if todo else {}, {}
+        for arm in arms:
+            if arm in todo:
+                jobs = [job for job in self.drawn(scope, arm) if self.validation(job) is not None]
+                jobs.sort(key=lambda job: level[job["fold"]] - self.validation(job))
+                clean = [[j for j in range(self.n_folds) if j != (k - 1) % self.n_folds] for k in range(self.n_folds)]
+                top = [[job["draw"] for job in jobs if job["fold"] in folds][:TOP] or [0] for folds in clean]
+                cells = sorted({(i, fold) for tops, folds in zip(top, clean) for i in tops for fold in folds})
+                missing = self.missing([self.job(scope, arm, i, fold, seed) for i, fold in cells for seed in SEEDS])
+                if missing:
+                    out[arm] = ("selection", missing)
+                    continue
+                means = [[self.mean_validation(scope, arm, i, folds) for i in tops] for tops, folds in zip(top, clean)]
+                best = [tops[int(np.argmax(m))] for tops, m in zip(top, means)]
+                self.select(scope, arm, best, {"top": top, "validation": means})
+            out[arm] = ("final", self.missing(self.final(scope, arm)))
+        return out
 
     def stage(self, scope):
         """{arm: (stage, runs to do)}, after the selections that can be made"""
+        if self.known:
+            return self.stage_known(scope)
         if self.name == "momentum":
             absent = [arm for arm in self.arms if f"{scope} {arm}" not in self.selected]
             assert not absent, f"not selected yet in the study main: {absent}"
@@ -178,16 +246,13 @@ class Study:
         todo = {arm: self.missing(self.drawn(scope, arm)) for arm in new}
         if any(todo.values()):  # the mean of a fold needs all the arms
             return {arm: ("draws", todo[arm]) if arm in new else ("final", []) for arm in self.arms}
-        fold_scores = {}
-        for job in (job for arm in self.arms for job in self.drawn(scope, arm)) if new else ():
-            if self.result(job) and self.validation(job) is not None:
-                fold_scores.setdefault(job["fold"], []).append(self.validation(job))
+        level = self.fold_means([scope]) if new else {}
         out = {}
         for arm in self.arms:
             if arm in new:
                 jobs = self.drawn(scope, arm)
                 scores = [
-                    -1.0 if self.validation(job) is None else self.validation(job) - np.mean(fold_scores[job["fold"]])
+                    -1.0 if self.validation(job) is None else self.validation(job) - level[job["fold"]]
                     for job in jobs
                 ]
                 top = [int(i) for i in np.argsort(-np.array(scores), kind="stable")[:TOP]]
@@ -204,7 +269,8 @@ class Study:
         return out
 
     def select(self, scope, arm, draw, details):
-        hp = draws(self.dataset, len(parse(arm)))[draw][0]
+        settings = self.draws(arm)
+        hp = [settings[i][0] for i in draw] if self.known else settings[draw][0]
         self.selected[f"{scope} {arm}"] = {"draw": draw, "hp": hp} | details
         path = self.selected_path(scope)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -239,7 +305,7 @@ def main():
     parser.add_argument("command", choices=("status", "select", "run", "list", "one"))
     parser.add_argument("study", choices=STUDIES)
     parser.add_argument("--dataset", required=True, choices=DATASETS)
-    parser.add_argument("--scopes", nargs="*", choices=SCOPES)
+    parser.add_argument("--scopes", nargs="*", choices=SCOPES + KNOWN)
     parser.add_argument("--arms", nargs="*", help="default: all the arms of the study")
     parser.add_argument("--jobs", type=int, default=1, help="run: processes")
     parser.add_argument("--out", help="list: folder of jobs.json and runs.txt")

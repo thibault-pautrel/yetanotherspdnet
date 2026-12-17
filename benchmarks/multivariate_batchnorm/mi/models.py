@@ -96,8 +96,8 @@ def make_batchnorm(kind, geometry, options, n, hp):
 
 
 class Net(nn.Module):
-    def __init__(self, arm, n_channels, n_classes, hp, n_domains=None):
-        """n_domains: one batch norm per domain (own statistics, shared biases), None: one for all"""
+    def __init__(self, arm, n_channels, n_classes, hp, n_domains=None, bias_mode="shared"):
+        """n_domains: one batch norm per domain, with its own statistics and biases shared or not, None: one for all"""
         super().__init__()
         specs, sizes = parse(arm), hp["sizes"]
         assert len(specs) == len(sizes), f"{arm}: {len(specs)} blocks, sizes {sizes}"
@@ -110,7 +110,7 @@ class Net(nn.Module):
                 continue
             batchnorm = make_batchnorm(kind, geometry, options, n, hp)
             if n_domains is not None:
-                batchnorm = BatchNormSPDDomain(batchnorm, n_domains, bias_mode="shared")
+                batchnorm = BatchNormSPDDomain(batchnorm, n_domains, bias_mode=bias_mode)
             self.batchnorms.append(batchnorm)
         self.after_reeig = any("after" in options for *_, options in specs)
         self.logeig = LogEig()

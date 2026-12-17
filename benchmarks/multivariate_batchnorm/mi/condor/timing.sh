@@ -15,8 +15,8 @@ while [ $# -gt 0 ]; do
         *)       options+=("$1"); shift ;;
     esac
 done
-dir="$MBN_RESULTS/timing/$(date +%Y%m%d_%H%M%S)"
-mkdir -p "$dir"
+mkdir -p "$MBN_RESULTS/timing"
+dir=$(mktemp -d "$MBN_RESULTS/timing/$(date +%Y%m%d_%H%M%S)_XXXX")  # two calls in the same second: two folders
 cat > "$dir/run.sh" <<RUN
 #!/bin/bash
 export MBN_VENV=$MBN_VENV

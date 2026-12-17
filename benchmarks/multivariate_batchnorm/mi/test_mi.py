@@ -50,6 +50,32 @@ def test_split(dataset):
     assert len(set(tested)) == 100
 
 
+def test_split_known(dataset):
+    """every trial is tested once; each part has every subject, session and class; contiguous blocks"""
+    _, labels, subjects, sessions = dataset
+    folds = [data.split_known(labels, subjects, sessions, fold) for fold in range(5)]
+    assert sorted(np.concatenate([parts["test"] for parts in folds])) == list(range(200))
+    for k, parts in enumerate(folds):
+        assert sorted(np.concatenate(list(parts.values()))) == list(range(200))
+        assert parts["val"].tolist() == folds[(k + 1) % 5]["test"].tolist()
+        assert set(subjects[parts["val"]]) == set(subjects)
+        # 2 trials per class in a block of 4 trials of a session
+        assert parts["test"].tolist() == [i for i in range(200) if i % 20 // 4 == k]
+
+
+def test_batches_known(dataset):
+    """batches of one subject, of min(size, trials of the subject) trials, without repetition"""
+    subjects = dataset[2]
+    generator = torch.Generator().manual_seed(0)
+    for size, expected in ((16, 10 * [16]), (64, 5 * [40])):
+        batches = train.make_batches(np.arange(200), subjects, "known_subject", size, generator)
+        assert [len(batch) for batch in batches] == expected
+        assert all(len(set(subjects[batch])) == 1 for batch in batches)
+        assert len(set(np.concatenate(batches))) == sum(expected)
+    batches = train.make_batches(np.arange(200), subjects, "known_pool", 64, generator)
+    assert [len(batch) for batch in batches] == [64] * 3 and len(set(subjects[batches[0]])) == 5
+
+
 @pytest.mark.parametrize("scope", train.SCOPES)
 @pytest.mark.parametrize("arm", ARMS)
 def test_train(dataset, scope, arm):
@@ -63,6 +89,33 @@ def test_train(dataset, scope, arm):
     again = train.train(dataset, scope, arm, 0, 1, hp, 5)
     assert again["train_loss"] == out["train_loss"] and again["test"] == out["test"]
     json.dumps(out)
+
+
+@pytest.mark.parametrize("scope", train.KNOWN)
+@pytest.mark.parametrize("arm", planner.STUDIES["known"])
+def test_train_known(dataset, scope, arm):
+    if arm == "GBWBN":
+        pytest.importorskip("yetanotherspdnet_main")
+    out = train.train(dataset, scope, arm, 1, 1, train.HP | {"sizes": [4], "batch": 8, "epochs": 2}, 5)
+    assert np.isfinite(out["train_loss"]).all() and out["subjects"]["test"] == [1, 2, 3, 4, 5]
+    assert set(out["test"]) == set(out["val"]) == {f"source_{policy}" for policy in train.SOURCE}
+    assert all(len(values) == 5 for values in out["test"].values())
+    json.dumps(out)
+
+
+def test_known_biases(dataset):
+    """own biases: after training they differ between the subjects; shared: they do not"""
+    covs, labels, subjects, _ = dataset
+    X, y = torch.from_numpy(covs), torch.from_numpy(labels)
+    domains = torch.from_numpy(subjects - 1)
+    for bias_mode in ("domain", "shared"):
+        hp = train.HP | {"sizes": [4], "batch": 8, "epochs": 2}
+        model = models.Net("SQRT-SKL", 6, 2, hp, 5, bias_mode)
+        train.fit(model, X, y, domains, {"train": np.arange(200)}, "known_subject", hp, torch.Generator().manual_seed(0))
+        a, b = model.layers(0, 0)[0], model.layers(0, 1)[0]
+        for name in a.parametrizations:
+            assert torch.equal(getattr(a, name), getattr(b, name)) == (bias_mode == "shared")
+        assert not torch.equal(a.running_mean, b.running_mean)
 
 
 def test_seed_and_failure(dataset, tmp_path):
@@ -233,10 +286,50 @@ def test_planner(tmp_path, monkeypatch):
     results = report.finished(again)
     rows = list(report.rows_of(results, "MEAN-AI"))
     assert [row["arm"] for row in rows] == arms and rows[3]["better"] == "9/9" and rows[3]["vs MEAN-AI"] == "+1.0"
-    assert len(list(report.planned(results))) == 3
+    assert len(list(report.planned(results, "main"))) == 3
     momentum = planner.Study("momentum", "BNCI2014_001", arms=["MEAN-AI", "SQRT-AI"])
     assert simulate(momentum) == (4 + 5) * 27
     assert len(report.finished(momentum)) == 9
+
+
+def test_planner_known(tmp_path, monkeypatch):
+    """a selection per test fold, which does not depend on any score of the tested trials"""
+    arms = ["NONE", "MEAN-AI", "SQRT-AI"]
+
+    def selected(folder, tampered):
+        """tampered: fold whose test trials get other scores, as test trials and as validation trials of fold - 1"""
+        monkeypatch.setattr(planner, "RESULTS", str(tmp_path / folder))
+        study = planner.Study("known", "BNCI2014_001", arms=arms)
+        n = 0
+        while todo := study.needed()[1]:
+            for path, job in todo.items():
+                rng = np.random.RandomState([job["draw"], job["fold"], len(job["arm"]), job["seed"] % 1000])
+                val, test = 0.5 + 0.1 * rng.rand(2)
+                if (job["fold"] + 1) % 5 == tampered:
+                    val = rng.rand()
+                if job["fold"] == tampered:
+                    test = rng.rand()
+                scores = {part: {"source_batches": [v] * 9} for part, v in (("val", val), ("test", test))}
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as f:
+                    json.dump(job | scores | {"seconds_per_step": 0.01}, f)
+                n += 1
+        return planner.Study("known", "BNCI2014_001", arms=arms), n
+
+    study, n = selected("a", None)
+    assert list(study.selected) == ["known_subject MEAN-AI", "known_subject SQRT-AI"] + [f"known_pool {a}" for a in arms]
+    assert 5 * (48 + 3 * 4 * 3) <= n <= 5 * (48 + 15 * 5 * 3)
+    for k in range(5):
+        other = selected(f"b{k}", k)[0]
+        for name, row in study.selected.items():
+            assert other.selected[name]["draw"][k] == row["draw"][k]
+            folds = {planner.draws("BNCI2014_001", 1, True)[i][1] for i in row["top"][k]}
+            assert (k - 1) % 5 not in folds and len(row["top"][k]) == 3
+    monkeypatch.setattr(planner, "RESULTS", str(tmp_path / "a"))
+    results = report.finished(study)
+    assert report.accuracies(results["known_pool", "NONE"], "source_batches").shape == (3, 9)
+    assert len(list(report.rows_of(results, "MEAN-AI"))) == 5
+    assert len(list(report.planned(results, "known"))) == 2
 
 
 def test_holm():
