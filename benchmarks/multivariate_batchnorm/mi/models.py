@@ -21,8 +21,11 @@ An arm names the batch norm of each block, <kind>-<geometry>[-<option>...], the 
     raw     DIAG: variances of the batch, without shrinkage (tensor_diagonal_mode of the layer)
     nomean  no learned mean (Gamma = I)
     kron    the tensor bias is vech(Z) -> vech(A Z A)
+    head    one linear classifier per domain, on the last block; needs one batch norm per domain
 Example of two blocks: SQRT-SKL>SQRT-SKL
 """
+
+import copy
 
 import torch
 from torch import nn
@@ -46,7 +49,7 @@ TENSORS = {
     "SQRT": {"tensor_format": "full", "tensor_full_mode": "sqrt"},
     "SQRTR": {"tensor_format": "full", "tensor_full_mode": "sqrt"},
 }
-OPTIONS = {"after", "transport", "dim", "raw", "nomean", "kron"}
+OPTIONS = {"after", "transport", "dim", "raw", "nomean", "kron", "head"}
 REALIGN_EVERY = 10
 
 
@@ -54,7 +57,8 @@ def parse(arm):
     """[(kind, geometry, options), ...], one per block"""
     blocks = []
     for block in arm.split(">"):
-        kind, geometry, *options = block.split("-") + [""] * ("-" not in block)
+        kind, *options = block.split("-")
+        geometry = options.pop(0) if options and options[0] in MEANS else ""
         assert set(options) <= OPTIONS, f"unknown option in {arm}"
         blocks.append((kind, geometry, options))
     return blocks
@@ -115,6 +119,9 @@ class Net(nn.Module):
         self.after_reeig = any("after" in options for *_, options in specs)
         self.logeig = LogEig()
         self.linear = nn.Linear(sizes[-1] * (sizes[-1] + 1) // 2, n_classes, dtype=torch.float64)
+        self.own_head = "head" in specs[-1][2]
+        if self.own_head:
+            self.linear = nn.ModuleList(copy.deepcopy(self.linear) for _ in range(n_domains))
 
     def batchnorm_input(self, X, domains, block):
         """input of the batch norm of a block"""
@@ -136,7 +143,13 @@ class Net(nn.Module):
         last = len(self.bimaps) - 1
         X = self.batchnorm_output(self.batchnorm_input(X, domains, last), domains, last)
         # exact gradient, unlike nn.Vech whose backward doubles the off-diagonal entries
-        return self.linear(SymMatrixToCoordinates.apply(self.logeig(X)))
+        X = SymMatrixToCoordinates.apply(self.logeig(X))
+        if not self.own_head:
+            return self.linear(X)
+        out = X.new_empty(len(X), self.linear[0].out_features)
+        for domain in torch.unique(domains).tolist():
+            out[domains == domain] = self.linear[domain](X[domains == domain])
+        return out
 
     def layers(self, block, domain):
         """batch norm of a block for a domain, [] without batch norm"""

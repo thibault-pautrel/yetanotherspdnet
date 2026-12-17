@@ -9,7 +9,8 @@ folds for known subjects).
 
 Studies main and known, PLANNED: the comparisons fixed in advance, with the correction of Holm in each scope and
 geometry. Study known: each arm with one batch norm per subject against the same with a single one, with the correction
-of Holm over the SKL arms and over the others. The p-values of the table are not corrected.
+of Holm over the SKL arms and over the others. Study controls, CONTROLS: own classifiers against own biases, then own
+against shared biases, with the correction of Holm in each list. The p-values of the table are not corrected.
 
 Usage: python report.py STUDY --dataset BNCI2014_001 [--reference MEAN-AI] [--out DIR]
 """
@@ -26,6 +27,18 @@ from train import KNOWN, SOURCE
 
 SCORES = ("adapted_all", "adapted_batches", "adapted_identity", *(f"source_{p}" for p in SOURCE))
 PLANNED = {"main": ("SQRT", "ADA", "LW", "MEAN"), "known": ("SQRTR", "ADA", "LW", "MEAN")}  # the first against the others
+CONTROLS = (
+    [
+        (("known_subject", a), ("known_subject", b))
+        for a, b in (
+            ("SCALF-SKL", "MEAN-SKL-head"),
+            ("SCALF-AI", "SCAL-AI-head"),
+            ("MEAN-SKL-head", "MEAN-SKL"),
+            ("MEAN-SKL-head", "NONE-head"),
+        )
+    ],
+    [(("known_subject", a), ("known_shared", a)) for a in ("MEAN-SKL", "SCALF-SKL", "ADA-SKL", "SQRTR-SKL")],
+)
 
 
 def accuracies(results, score):
@@ -38,9 +51,8 @@ def accuracies(results, score):
     rows = []
     for seed in SEEDS:
         runs = [r for r in results if r["seed"] == seed]
-        rows.append(
-            join([r["test"][score] if "error" not in r else np.zeros(sizes.get(r["fold"], max(sizes.values(), default=1))) for r in runs])
-        )
+        failed = {r["fold"]: np.zeros(sizes.get(r["fold"], max(sizes.values(), default=1))) for r in runs}
+        rows.append(join([failed[r["fold"]] if "error" in r else r["test"][score] for r in runs]))
     return 100 * np.array(rows)
 
 
@@ -112,6 +124,15 @@ def line(name, test, p):
     return f"- {name}: {test[0]:+.1f} points, better for {test[1]}/{test[2]} subjects, p = {p:.2g} (Holm)"
 
 
+def controls(results):
+    """lines of the comparisons of the study controls"""
+    for pairs in CONTROLS:
+        tests = {(a, b): compare(results[a], results[b]) for a, b in pairs if a in results and b in results}
+        tests = {pair: test for pair, test in tests.items() if test}
+        for ((a, b), test), p in zip(tests.items(), holm([test[3] for test in tests.values()])):
+            yield line(f"{' '.join(a)} - {' '.join(b)}", test, p)
+
+
 def planned(results, study):
     """lines of the planned comparisons"""
     first, *others = PLANNED[study]
@@ -141,7 +162,10 @@ if __name__ == "__main__":
     parser.add_argument("--out", default=".")
     args = parser.parse_args()
     results = finished(Study(args.study, args.dataset, KNOWN if args.study == "known" else None))
-    if args.study not in ("momentum", "known"):
+    if args.study == "controls":
+        compared = {key for pairs in CONTROLS for pair in pairs for key in pair}
+        results = {k: r for k, r in finished(Study("known", args.dataset)).items() if k in compared} | results
+    elif args.study not in ("momentum", "known"):
         results = finished(Study("main", args.dataset, arms=[args.reference])) | results
     rows = list(rows_of(results, args.reference))
     if not rows:
@@ -156,6 +180,8 @@ if __name__ == "__main__":
     text = "\n".join(f"| {line} |" for line in lines) + "\n"
     if args.study in PLANNED:
         text += "\n" + "\n".join(planned(results, args.study)) + "\n"
+    if args.study == "controls":
+        text += "\n" + "\n".join(controls(results)) + "\n"
     with open(f"{path}.md", "w") as f:
         f.write(text)
     print(text)

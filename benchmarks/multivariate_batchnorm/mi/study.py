@@ -22,7 +22,9 @@ Studies (arms: models.py):
 - options: no learned mean, Kronecker bias;
 - momentum: the selected settings of main with other momenta of the running statistics (variants);
 - known: known subjects, one batch norm per subject with its own biases (scope "known_subject"), or a single one
-  ("known_pool"). With --scopes known_shared: own statistics, shared biases.
+  ("known_pool");
+- controls, after the draws of known: does the gain of the own biases come from a classifier fitted to each subject? One
+  linear classifier per subject (-head) in "known_subject"; own statistics but shared biases in "known_shared".
 The default scope of the others is "subject", one batch norm per subject. It is "pool" for momentum: a new subject has no
 running statistics of its own.
 
@@ -63,6 +65,7 @@ STUDIES = {
         *("NONE", "SCAL-AI", "GBWBN"),
         *(f"{kind}-{g}" for kind in ("MEAN", "LW", "ADA", "SQRT", "SQRTR", "SCALF") for g in GEOMETRIES),
     ),
+    "controls": ("NONE-head", "MEAN-SKL-head", "SCAL-AI-head", "MEAN-SKL", "SCALF-SKL", "ADA-SKL", "SQRTR-SKL"),
 }
 
 N_DRAWS, TOP, CONFIRMATION = 48, 3, 3
@@ -131,9 +134,10 @@ class Study:
 
     def __init__(self, name, dataset, scopes=None, arms=None):
         self.name, self.dataset = name, dataset
-        self.known = name == "known"
+        self.known = name in ("known", "controls")
         self.n_folds = KNOWN_FOLDS if self.known else DATASETS[dataset]["n_folds"]
-        self.scopes = scopes or {"momentum": ("pool",), "known": KNOWN[:2]}.get(name, ("subject",))
+        default = {"momentum": ("pool",), "known": KNOWN[:2], "controls": ("known_subject", "known_shared")}
+        self.scopes = scopes or default.get(name, ("subject",))
         assert all((scope in KNOWN) == self.known for scope in self.scopes), f"scopes of {name}: {self.scopes}"
         self.arms = arms or STUDIES[name]
         self.results = {}  # files already read
@@ -148,7 +152,9 @@ class Study:
         return os.path.join(RESULTS, self.dataset, f"selected_{study}_{scope}.json")
 
     def arms_of(self, scope):
-        """known subjects: no batch norm in known_pool only, as M. Gallet"""
+        """known subjects: no batch norm in known_pool only, as M. Gallet; controls: own classifiers in known_subject only"""
+        if self.name == "controls":
+            return [arm for arm in self.arms if arm.endswith("-head") == (scope == "known_subject")]
         return [arm for arm in self.arms if arm != "NONE" or not self.known or scope == "known_pool"]
 
     def draws(self, arm):
@@ -212,7 +218,9 @@ class Study:
         # the mean of a fold needs all the arms of all the scopes
         if todo and any(self.missing(self.drawn(s, arm)) for s in self.scopes for arm in self.arms_of(s)):
             return {arm: ("draws", todo.get(arm, [])) for arm in arms}
-        level, out = self.fold_means(self.scopes) if todo else {}, {}
+        # controls: the mean of known, to rank the draws as it does
+        reference = Study("known", self.dataset) if self.name == "controls" else self
+        level, out = reference.fold_means(reference.scopes) if todo else {}, {}
         for arm in arms:
             if arm in todo:
                 jobs = [job for job in self.drawn(scope, arm) if self.validation(job) is not None]

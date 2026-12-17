@@ -63,6 +63,9 @@ Study `known`, as the group batch norms of M. Gallet on CI4R: the test trials co
 - Selection: 48 draws; for each test fold, the 3 best ones on the folds whose validation trials are not tested, on all these
   folds with 3 seeds; the best mean is tested. No score of the tested trials is used.
 
+Study `controls`, after `known`: is the gain of the own biases the one of a classifier fitted to each subject? One linear
+classifier per subject (`-head`) without full bias, and own statistics with shared biases (`known_shared`).
+
 Differences with his study: accuracy instead of macro F1 (balanced classes); alpha, beta, theta and the initial bias are drawn;
 the folds of the draws are balanced; warm-up of the running statistics; random batches in the re-estimation instead of the
 order of the file; tests on the 9 subjects instead of the 5 folds.

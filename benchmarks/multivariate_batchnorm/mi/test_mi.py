@@ -16,7 +16,8 @@ import train
 from yetanotherspdnet.nn import batchnorm_statistics
 
 
-ARMS = sorted({arm for arms in planner.STUDIES.values() for arm in arms} | {"SQRT-SKL>SQRT-SKL"})
+ARMS = {arm for arms in planner.STUDIES.values() for arm in arms if not arm.endswith("-head")}  # head: known subjects only
+ARMS = sorted(ARMS | {"SQRT-SKL>SQRT-SKL"})
 
 
 @pytest.fixture(scope="module")
@@ -116,6 +117,29 @@ def test_known_biases(dataset):
         for name in a.parametrizations:
             assert torch.equal(getattr(a, name), getattr(b, name)) == (bias_mode == "shared")
         assert not torch.equal(a.running_mean, b.running_mean)
+
+
+@pytest.mark.parametrize("arm", ["NONE-head", "MEAN-SKL-head", "SCAL-AI-head"])
+def test_own_classifiers(dataset, arm):
+    """one classifier per subject, trained by its batches only, the same for all before training"""
+    covs, labels, subjects, _ = dataset
+    X, y, domains = torch.from_numpy(covs), torch.from_numpy(labels), torch.from_numpy(subjects - 1)
+    hp = train.HP | {"sizes": [4], "batch": 8, "epochs": 2}
+    model = models.Net(arm, 6, 2, hp, 5, "domain")
+    before = [head.weight.clone() for head in model.linear]
+    assert all(torch.equal(before[0], weight) for weight in before)
+    parts = {"train": np.flatnonzero(subjects != 5)}
+    train.fit(model, X, y, domains, parts, "known_subject", hp, torch.Generator().manual_seed(0))
+    moved = [not torch.equal(head.weight, weight) for head, weight in zip(model.linear, before)]
+    assert moved == [True] * 4 + [False]
+    # each trial goes through the classifier of its subject
+    model.eval()
+    trials = torch.tensor([0, 45, 81, 1])
+    with torch.no_grad():
+        alone = torch.cat([model(X[[i]], domains[[i]]) for i in trials.tolist()])
+        torch.testing.assert_close(model(X[trials], domains[trials]), alone)
+    out = train.train(dataset, "known_subject", arm, 1, 1, hp, 5)
+    assert all(len(values) == 5 for values in out["test"].values())
 
 
 def test_seed_and_failure(dataset, tmp_path):
@@ -261,7 +285,7 @@ def simulate(study):
             rng = np.random.RandomState(abs(hash(path)) % 2**32)
             # easy and hard folds, best setting: draw 7; the arms differ by 1 point
             value = 0.4 + 0.05 * job["fold"] - 0.001 * abs(job["draw"] - 7) + 0.01 * job["arm"].startswith("SQRT")
-            scores = {f"{a}_{p}": [value + 0.001 * rng.rand()] for a, p in [("adapted", "all"), ("adapted", "batches")]}
+            scores = {f"{a}_{p}": [value + 0.001 * rng.rand()] for a, p in [("adapted", "all"), ("adapted", "batches"), ("source", "batches")]}
             result = {"val": scores, "test": scores, "seconds_per_step": 0.01}
             if job["draw"] == 8:
                 result = {"error": "FloatingPointError"}
@@ -330,6 +354,14 @@ def test_planner_known(tmp_path, monkeypatch):
     assert report.accuracies(results["known_pool", "NONE"], "source_batches").shape == (3, 9)
     assert len(list(report.rows_of(results, "MEAN-AI"))) == 5
     assert len(list(report.planned(results, "known"))) == 2
+
+    controls = planner.Study("controls", "BNCI2014_001")
+    assert controls.arms_of("known_subject") == ["NONE-head", "MEAN-SKL-head", "SCAL-AI-head"]
+    assert controls.arms_of("known_shared") == ["MEAN-SKL", "SCALF-SKL", "ADA-SKL", "SQRTR-SKL"]
+    level = planner.Study("known", "BNCI2014_001").fold_means(train.KNOWN[:2])
+    monkeypatch.setattr(planner.Study, "fold_means", lambda *_: level)  # the three arms simulated above
+    assert 7 * (48 + 36) <= simulate(controls) <= 7 * (48 + 225)
+    assert len(report.finished(controls)) == 7
 
 
 def test_holm():
