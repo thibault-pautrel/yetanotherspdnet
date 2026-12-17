@@ -56,8 +56,8 @@ bash condor/setup.sh                                  # once, on the user interf
 source condor/env.sh
 python data.py --out $MBN_DATA                        # once
 MBN_STEPS=50 MBN_RESULTS=$MBN_RESULTS/trial bash condor/submit.sh main BNCI2014_001 --arms MEAN-AI SQRT-AI
-bash condor/timing.sh --gpu                           # CPU or GPU?
-bash condor/submit.sh main BNCI2014_001               # --gpu: on GPUs
+bash condor/timing.sh --flash --steps 20               # time per step, 3 jobs with all the arms. --gpu: CPU or GPU?
+bash condor/submit.sh main BNCI2014_001               # --gpu: on GPUs, --flash: at once, 1 hour at most per run
 python study.py status main --dataset BNCI2014_001    # progress
 python report.py main --dataset BNCI2014_001 --out reports
 ```
