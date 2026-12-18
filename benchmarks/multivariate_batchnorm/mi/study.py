@@ -106,7 +106,7 @@ def draws(dataset, n_blocks, known=False):
                 "sizes": sizes,
                 "batch": rng.choice(batches),
                 "lr": log_uniform(1e-3, 0.3),
-                "epochs": rng.randint(40, 150),
+                "epochs": rng.randint(*DATASETS[dataset].get("epochs", (40, 150))),
                 "eps": log_uniform(1e-5, 0.1),
                 "beta": log_uniform(0.01, 0.5),
                 "alpha": log_uniform(0.01, 0.9),
@@ -324,7 +324,7 @@ def main():
             job = json.load(f)[args.path]
         if not os.path.exists(args.path):
             _init(args.dataset)
-            _run((args.path, job, DATASETS[args.dataset]["n_folds"]))
+            run(_dataset, job, args.path, DATASETS[args.dataset]["n_folds"], own=True)
         return
     study = Study(args.study, args.dataset, args.scopes, args.arms)
     state, todo = study.needed()

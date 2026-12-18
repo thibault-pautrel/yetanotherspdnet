@@ -126,7 +126,7 @@ def fit(model, X, y, domains, parts, scope, hp, generator):
 def score(model, X, y, domains, parts, scope, size, generator):
     """({"val" or "test": {statistics: accuracy of each subject}}, average tr(Q) / d of SQRT over the subjects or None)"""
     ids = domains.cpu().numpy()
-    trained = {k: v.clone() for k, v in model.state_dict().items()}
+    trained = {k: v.clone() for k, v in model.named_buffers()}  # the parameters do not change here
     rotations, alignments = {}, []
     if scope == "subject":
         for block in range(len(model.batchnorms)):
@@ -137,7 +137,7 @@ def score(model, X, y, domains, parts, scope, size, generator):
 
     def correct(policy, trials, batches, common=False):
         """with the statistics re-estimated on batches; all the trials are errors if these cannot be computed"""
-        model.load_state_dict(trained)
+        model.load_state_dict(trained, strict=False)
         for block, Q in rotations.items() if common else ():
             for layer in model.layers(block, ids[trials[0]]):
                 start_from(layer, Q)
@@ -172,8 +172,8 @@ def score(model, X, y, domains, parts, scope, size, generator):
     return scores, float(np.mean(alignments)) if alignments else None
 
 
-def train(dataset, scope, arm, fold, seed, hp, n_folds, device="cpu"):
-    """dataset: output of data.load"""
+def train(dataset, scope, arm, fold, seed, hp, n_folds, device="cpu", own=False):
+    """dataset: output of data.load. own: its covariances may be scaled in place, to save memory (one run per process)"""
     torch.manual_seed(seed)
     covs, labels, subjects, sessions = dataset
     if scope in KNOWN:
@@ -181,7 +181,7 @@ def train(dataset, scope, arm, fold, seed, hp, n_folds, device="cpu"):
     else:
         parts = data.split(labels, subjects, sessions, n_folds, fold)
     scale = geometric_scale(covs[parts["train"]])
-    X = torch.from_numpy(covs * scale).to(device)
+    X = torch.from_numpy(np.multiply(covs, scale, out=covs if own else None)).to(device)
     y = torch.from_numpy(labels).long().to(device)
     domains = torch.from_numpy(np.unique(subjects, return_inverse=True)[1]).to(device)
     n_domains = None if scope in ("pool", "known_pool") else int(domains.max()) + 1
@@ -198,13 +198,13 @@ def train(dataset, scope, arm, fold, seed, hp, n_folds, device="cpu"):
     }
 
 
-def run(dataset, job, path, n_folds):
+def run(dataset, job, path, n_folds, own=False):
     """result of job = {"scope", "arm", "fold", "seed", "hp", ...} in the file path; a failed run has an "error" """
     torch.set_num_threads(1)
     device = os.environ.get("MBN_DEVICE", "cpu")
     start = time.perf_counter()
     try:
-        out = train(dataset, *(job[k] for k in ("scope", "arm", "fold", "seed", "hp")), n_folds, device)
+        out = train(dataset, *(job[k] for k in ("scope", "arm", "fold", "seed", "hp")), n_folds, device, own)
     except (FloatingPointError, torch.linalg.LinAlgError) as error:  # any other error is not a failure of the arm
         out = {"error": f"{type(error).__name__}: {error}"[:300]}
     gpu = torch.cuda.get_device_name() if device != "cpu" else None

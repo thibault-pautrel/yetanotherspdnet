@@ -38,9 +38,12 @@ def common_rotation(layers):
     average tr(Q) / d). Q drifts for each domain, while the biases and the head are shared. tr(Q) / d is 1 for Q = I,
     about 0 for an unrelated rotation
     """
-    Q = torch.stack([orthogonal_factor(layer, layer.Covbias) for layer in layers])
-    U, _, Vh = torch.linalg.svd(Q.mean(0))
-    return U @ Vh, torch.diagonal(Q, dim1=1, dim2=2).mean().item()
+    total, trace = 0, 0.0  # without stacking the d x d matrices of all the domains
+    for layer in layers:
+        Q = orthogonal_factor(layer, layer.Covbias)
+        total, trace = total + Q, trace + torch.diagonal(Q).mean().item()
+    U, _, Vh = torch.linalg.svd(total / len(layers))
+    return U @ Vh, trace / len(layers)
 
 
 def start_from(layer, Q):

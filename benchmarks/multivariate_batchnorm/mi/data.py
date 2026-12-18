@@ -20,7 +20,9 @@ from spdnet_datasets.moabb import subject_fold_splits
 # PhysionetMI: subjects 88, 92 and 100 have another sampling rate or trial count
 DATASETS = {
     "BNCI2014_001": {"events": ["left_hand", "right_hand", "feet", "tongue"], "n_folds": 9},
-    "PhysionetMI": {"events": ["left_hand", "right_hand", "hands", "feet"], "excluded": (88, 92, 100), "n_folds": 10},
+    "PhysionetMI": {"events": ["left_hand", "right_hand", "hands", "feet"], "excluded": (88, 92, 100), "n_folds": 10,
+                    # about twice the training trials of BNCI and a BiMap from 64 channels: shorter runs, 1 hour at most
+                    "epochs": (10, 50)},
 }
 KNOWN_FOLDS = 5  # blocks of trials of each subject
 # MNE configuration keys of the download folder of each data set
